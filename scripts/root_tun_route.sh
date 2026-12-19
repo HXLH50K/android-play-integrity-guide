@@ -1,0 +1,69 @@
+#!/system/bin/sh
+# Place at: /data/adb/service.d/root_tun_route.sh (chmod 755)
+# Route unmarked uid 0 (root) traffic through v2rayNG tun0 when VPN is active.
+# Leaves non-root apps (e.g. QQ/WeChat), LAN, and netd explicit/protected sockets untouched.
+
+IP=/system/bin/ip
+PRIO=13001
+PIDFILE=/dev/.root_tun_route.pid
+
+if [ -f "$PIDFILE" ]; then
+    oldpid=$(cat "$PIDFILE" 2>/dev/null)
+    if [ -n "$oldpid" ]; then
+        kill "$oldpid" 2>/dev/null || true
+    fi
+fi
+
+(
+    until [ "$(/system/bin/getprop sys.boot_completed)" = "1" ]; do
+        sleep 2
+    done
+
+    sync_rule() {
+        tbl=""
+        if "$IP" link show dev tun0 2>/dev/null | grep -q "UP"; then
+            tbl=$(awk '$2=="tun0"{t=$1} END{print t}' /data/misc/net/rt_tables 2>/dev/null)
+            [ -n "$tbl" ] || tbl="tun0"
+            if [ -z "$("$IP" route show table "$tbl" 2>/dev/null)" ]; then
+                tbl=""
+            fi
+        fi
+
+        if [ -n "$tbl" ]; then
+            cur4=$("$IP" rule show priority "$PRIO" 2>/dev/null)
+            case "$cur4" in
+                *"lookup $tbl "*|*"lookup tun0 "*) ;;
+                *)
+                    "$IP" rule del priority "$PRIO" 2>/dev/null || true
+                    "$IP" rule add priority "$PRIO" from all fwmark 0x0/0x30000 iif lo uidrange 0-0 lookup "$tbl" 2>/dev/null || true
+                    ;;
+            esac
+            cur6=$("$IP" -6 rule show priority "$PRIO" 2>/dev/null)
+            case "$cur6" in
+                *"lookup $tbl "*|*"lookup tun0 "*) ;;
+                *)
+                    "$IP" -6 rule del priority "$PRIO" 2>/dev/null || true
+                    "$IP" -6 rule add priority "$PRIO" from all fwmark 0x0/0x30000 iif lo uidrange 0-0 lookup "$tbl" 2>/dev/null || true
+                    ;;
+            esac
+        else
+            "$IP" rule del priority "$PRIO" 2>/dev/null || true
+            "$IP" -6 rule del priority "$PRIO" 2>/dev/null || true
+        fi
+    }
+
+    sync_rule
+    while true; do
+        "$IP" monitor link 2>/dev/null | while IFS= read -r line; do
+            case "$line" in
+                *tun0*)
+                    sleep 1
+                    sync_rule
+                    ;;
+            esac
+        done
+        sleep 3
+        sync_rule
+    done
+) </dev/null >/dev/null 2>&1 &
+echo $! > "$PIDFILE"
