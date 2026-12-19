@@ -1,0 +1,6 @@
+id=keybox_webdav_pull
+name=Keybox WebDAV Pull (接收机)
+version=v1.0.0
+versionCode=100
+author=android-play-integrity-guide
+description=Poll WebDAV (default 24h, ETag 304) and update local keybox.xml when changed. Open WebUI to configure.

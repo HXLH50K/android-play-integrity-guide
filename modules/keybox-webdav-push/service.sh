@@ -1,10 +1,9 @@
 #!/system/bin/sh
-# Background periodic sync daemon for Keybox WebDAV Sync module.
-# Idle uses pure sleep (0% CPU); survives long uptimes without rebooting.
+# Periodically checks local keybox.xml hash (0 WebDAV traffic unless file changed).
 
 MODDIR="${0%/*}"
 GETPROP=/system/bin/getprop
-PIDFILE=/dev/.keybox_webdav_sync.pid
+PIDFILE=/dev/.keybox_webdav_push.pid
 
 if [ -f "$PIDFILE" ]; then
     oldpid=$(cat "$PIDFILE" 2>/dev/null || true)
@@ -19,26 +18,23 @@ fi
     until [ "$("$GETPROP" sys.boot_completed)" = "1" ]; do
         sleep 3
     done
-
-    # Allow network / root_tun_route to initialize after boot
     sleep 25
 
     while true; do
-        if [ -f "$MODDIR/disable" ] || [ -f "$MODDIR/remove" ] || [ ! -f "$MODDIR/sync.sh" ]; then
+        if [ -f "$MODDIR/disable" ] || [ -f "$MODDIR/remove" ] || [ ! -f "$MODDIR/push.sh" ]; then
             rm -f "$PIDFILE"
             exit 0
         fi
 
-        if ! /system/bin/sh "$MODDIR/sync.sh"; then
-            # Short retry in case Wi-Fi / VPN came up late after boot
+        if ! /system/bin/sh "$MODDIR/push.sh"; then
             sleep 180
-            if [ ! -f "$MODDIR/disable" ] && [ ! -f "$MODDIR/remove" ] && [ -f "$MODDIR/sync.sh" ]; then
-                /system/bin/sh "$MODDIR/sync.sh" || true
+            if [ ! -f "$MODDIR/disable" ] && [ ! -f "$MODDIR/remove" ] && [ -f "$MODDIR/push.sh" ]; then
+                /system/bin/sh "$MODDIR/push.sh" || true
             fi
         fi
 
         HOURS=6
-        if [ -r /data/adb/keybox_sync.conf ]; then
+        if [ -r /data/adb/keybox_webdav_push.conf ]; then
             while IFS= read -r line || [ -n "$line" ]; do
                 line=$(printf '%s' "$line" | tr -d '\r')
                 case "$line" in
@@ -54,9 +50,8 @@ fi
                         esac
                         ;;
                 esac
-            done < /data/adb/keybox_sync.conf
+            done < /data/adb/keybox_webdav_push.conf
         fi
-
         sleep $((HOURS * 3600))
     done
 ) </dev/null >/dev/null 2>&1 &

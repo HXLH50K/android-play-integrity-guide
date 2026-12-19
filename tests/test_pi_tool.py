@@ -250,30 +250,6 @@ class KeyboxAndConfigTests(unittest.TestCase):
         self.assertEqual(changes2, [])
         self.assertEqual(merged2, merged)
 
-    def test_webdav_config_rejects_placeholders(self) -> None:
-        example = pt.REPO_ROOT / "scripts" / "keybox_sync.conf.example"
-        with self.assertRaises(pt.ToolError) as ctx:
-            pt.load_webdav_config(str(example))
-        self.assertIn("占位符", str(ctx.exception))
-
-    def test_webdav_config_parses_valid_file(self) -> None:
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False, suffix=".conf") as fh:
-            fh.write(
-                'WEBDAV_URL="https://nas.myhome.test/keybox.xml"\n'
-                'WEBDAV_USER="alice"\n'
-                "WEBDAV_PASS='s3cr3t'\n"
-                "RENEW_INTERVAL_DAYS=12\n"
-            )
-            tmp_path = fh.name
-        try:
-            cfg = pt.load_webdav_config(tmp_path)
-            self.assertEqual(cfg.url, "https://nas.myhome.test/keybox.xml")
-            self.assertEqual(cfg.user, "alice")
-            self.assertEqual(cfg.password, "s3cr3t")
-            self.assertEqual(cfg.renew_interval_days, 12)
-        finally:
-            os.unlink(tmp_path)
-
     def test_normalize_lf(self) -> None:
         self.assertEqual(pt.normalize_lf_bytes(b"#!/system/bin/sh\r\necho hi\r\n"), b"#!/system/bin/sh\necho hi\n")
 
@@ -306,52 +282,46 @@ class KeyboxAndConfigTests(unittest.TestCase):
         self.assertEqual(a2.serial, "SER1")
         self.assertTrue(a2.non_interactive)
 
-    def test_build_module_zip_generic_and_embedded(self) -> None:
+    def test_build_push_and_pull_module_zips(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            generic_zip = Path(td) / "generic.zip"
-            pt.build_module_zip(generic_zip, embed_config=None)
-            with zipfile.ZipFile(generic_zip, "r") as zf:
-                names = set(zf.namelist())
-                self.assertIn("META-INF/com/google/android/update-binary", names)
-                self.assertIn("module.prop", names)
-                self.assertIn("service.sh", names)
-                self.assertIn("action.sh", names)
-                self.assertIn("sync.sh", names)
-                self.assertIn("webroot/index.html", names)
-                self.assertNotIn("keybox_sync.conf", names)
-                for n in names:
-                    self.assertNotIn(b"\r", zf.read(n), f"CR found in zip entry {n}")
-                sync_mode = (zf.getinfo("sync.sh").external_attr >> 16) & 0o777
-                self.assertEqual(sync_mode, 0o755)
+            built = pt.cmd_build_modules(out_dir=td)
+            self.assertEqual(len(built), 2)
+            for kind, expected_script in (("push", "push.sh"), ("pull", "pull.sh")):
+                zp = Path(td) / pt.MODULE_SPECS[kind]["zip"]
+                self.assertTrue(zp.is_file())
+                with zipfile.ZipFile(zp, "r") as zf:
+                    names = set(zf.namelist())
+                    self.assertIn("META-INF/com/google/android/update-binary", names)
+                    self.assertIn("module.prop", names)
+                    self.assertIn("service.sh", names)
+                    self.assertIn("action.sh", names)
+                    self.assertIn(expected_script, names)
+                    self.assertIn("webroot/index.html", names)
+                    for n in names:
+                        self.assertNotIn(b"\r", zf.read(n), f"CR found in {kind} zip entry {n}")
+                    mode = (zf.getinfo(expected_script).external_attr >> 16) & 0o777
+                    self.assertEqual(mode, 0o755)
 
-            cfg = pt.WebDavConfig(url="https://dav.test/kb.xml", user="u", password="p$1")
-            priv_zip = Path(td) / "private.zip"
-            pt.build_module_zip(priv_zip, embed_config=pt.render_device_conf(cfg, role="issuer"))
-            with zipfile.ZipFile(priv_zip, "r") as zf:
-                self.assertIn("keybox_sync.conf", zf.namelist())
-                conf_text = zf.read("keybox_sync.conf").decode("utf-8")
-                self.assertIn("ROLE=issuer", conf_text)
-                self.assertIn("WEBDAV_PASS=p$1", conf_text)
-
-    def test_hot_deploy_module_pushes_files_and_starts_daemon(self) -> None:
-        pushed = []
-        cmds = []
-
-        dev = pt.Device(pt.AdbClient("adb"), pt.AdbDeviceEntry("SER1", "device"))
-        cfg = pt.WebDavConfig(url="https://dav.test/kb.xml", user="u", password="p")
-        with (
-            mock.patch.object(dev, "push_root_file", side_effect=lambda data, path, mode="644", **kw: pushed.append((path, mode))),
-            mock.patch.object(dev, "root_shell", side_effect=lambda cmd, timeout=30: (cmds.append(cmd), pt.RunResult(0, "ok", ""))[1]),
+    def test_install_module_hot_deploys_and_starts_service(self) -> None:
+        for kind, mod_id, script_name in (
+            ("push", "keybox_webdav_push", "push.sh"),
+            ("pull", "keybox_webdav_pull", "pull.sh"),
         ):
-            pt.hot_deploy_module(dev, cfg, role="consumer", run_now=True)
+            pushed = []
+            cmds = []
+            dev = pt.Device(pt.AdbClient("adb"), pt.AdbDeviceEntry("SER1", "device"))
+            with (
+                mock.patch.object(dev, "push_root_file", side_effect=lambda data, path, mode="644", **kw: pushed.append((path, mode))),
+                mock.patch.object(dev, "root_shell", side_effect=lambda cmd, timeout=30: (cmds.append(cmd), pt.RunResult(0, "ok", ""))[1]),
+            ):
+                pt.cmd_install_module(dev, kind)
 
-        paths = dict(pushed)
-        self.assertEqual(paths["/data/adb/keybox_sync.conf"], "600")
-        self.assertEqual(paths[f"{pt.MODULE_REMOTE_DIR}/service.sh"], "755")
-        self.assertEqual(paths[f"{pt.MODULE_REMOTE_DIR}/action.sh"], "755")
-        self.assertEqual(paths[f"{pt.MODULE_REMOTE_DIR}/webroot/index.html"], "644")
-        self.assertTrue(any(f"{pt.MODULE_REMOTE_DIR}/service.sh" in c for c in cmds))
-        self.assertTrue(any(f"{pt.MODULE_REMOTE_DIR}/sync.sh" in c for c in cmds))
+            paths = dict(pushed)
+            remote_dir = f"/data/adb/modules/{mod_id}"
+            self.assertEqual(paths[f"{remote_dir}/{script_name}"], "755")
+            self.assertEqual(paths[f"{remote_dir}/service.sh"], "755")
+            self.assertEqual(paths[f"{remote_dir}/webroot/index.html"], "644")
+            self.assertTrue(any(f"{remote_dir}/service.sh" in c for c in cmds))
 
 
 if __name__ == "__main__":

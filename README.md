@@ -29,10 +29,11 @@
 | `.\run.bat setup` | 一键基础配置：部署 `root_tun_route` + 补齐 `target.txt` 核心项 + 刷新 PIF（可附 `--keybox <路径>`） |
 | `.\run.bat tun-route` | 一键部署、立即启动并验证 `root_tun_route.sh`（卸载加 `--remove`） |
 | `.\run.bat update-pif` | 一键开启 PIF 安全补丁同步并拉取最新 Canary `pif.prop` |
-| `.\run.bat issue-rkp --out .local\keybox.xml` | 在可签发旧机上签发私有 RKP Keybox 并安装（加 `--upload` 可同步传 WebDAV） |
+| `.\run.bat issue-rkp --out .local\keybox.xml` | 在可签发旧机上签发私有 RKP Keybox 并安装（可同时备份至本机） |
 | `.\run.bat install-keybox <path>` | 校验并原子安装本地 `keybox.xml`，默认联动热刷新 GMS 缓存 |
 | `.\run.bat sync-usb` | **双机 USB 直连同步**：同时连接旧机与新机时一键复制 Keybox（加 `--provision` 先签发再同步） |
-| `.\run.bat webdav --action pull` | WebDAV 同步与模块部署（支持 `pull` / `push` / `deploy-issuer` / `deploy-consumer` / `build-zip`） |
+| `.\run.bat build-modules` | 离线打包两个 WebDAV 同步模块 zip（`keybox-webdav-push.zip` + `keybox-webdav-pull.zip`） |
+| `.\run.bat install-module push\|pull` | 免重启热装 `keybox-webdav-push`（签发机）或 `keybox-webdav-pull`（接收机） |
 | `.\run.bat reload-gms` | 清理 `persistent_keys` 与 GMS DroidGuard 缓存（`dg.db*` + `app_dg_cache/*`）并重启 GMS / Play 商店 |
 
 > 多设备快捷指定示例：`.\run.bat -s <序列号> doctor`；双机直连示例：`.\run.bat sync-usb --from <旧机> --to <新机> --provision`。
@@ -42,14 +43,11 @@
 ```text
 .
 ├── run.bat / run.sh                 # 电脑端一键入口（双击进菜单 / 支持 CLI 子命令）
-├── module/                          # 通用 Magisk / KernelSU / APatch 无感 WebDAV 同步模块源码
-│   ├── module.prop                  # 模块元信息（同步结果动态回显到 description）
-│   ├── service.sh / action.sh       # 后台 6h 轻轮询守护 + 管理器原生「操作」按钮
-│   ├── sync.sh                      # 签发/拉取核心脚本（XML 校验 + 原子替换）
-│   └── webroot/index.html           # 极简离线 WebUI（手机键盘直接填 WebDAV 配置与看日志）
+├── modules/
+│   ├── keybox-webdav-push/          # 签发机模块：本地 keybox 变化才上传（0 冗余流量）+ WebUI
+│   └── keybox-webdav-pull/          # 接收机模块：默认 24h 轮询 + ETag 304 省流 + WebUI
 ├── scripts/
 │   ├── pi_tool.py                   # 电脑端主工具（Python 3 标准库，零外部依赖）
-│   ├── keybox_sync.conf.example     # WebDAV 配置模板（复制到根目录 keybox_sync.conf 使用）
 │   └── device/
 │       └── root_tun_route.sh        # Root 流量走 v2rayNG tun0 策略路由守护
 └── tests/test_pi_tool.py            # 核心检查与模块打包单元测试
@@ -188,62 +186,38 @@
 
 ---
 
-## 6. 多设备 Keybox 同步与全自动分发
+## 6. 多设备 Keybox 自动同步（双模块 WebDAV 方案）
 
-个人拥有 2–5 台设备时，按使用习惯二选一：
+个人拥有多台设备（1 台可自签旧机 + 若干接收机）时，只需做一件事：**签发机照常靠自身模块维持三绿，再用两个职责单一的 KSU / Magisk / APatch 模块通过 WebDAV 同步 `keybox.xml`**（如果偶尔插线，也可以直接用 `.\run.bat sync-usb`）。
 
-| 方案 | 优点 | 缺点 / 注意 | 推荐场景 |
-| --- | --- | --- | --- |
-| **电脑端 USB 直连** (`sync-usb`) | 零服务器、零云端、无需手机存凭据，插线一键完成 | 需要设备连电脑 | 定期插线同步 2–3 台设备 |
-| **WebDAV 自动分发**（推荐远程） | 支持坚果云 / Alist / Nextcloud / NAS，外网随时同步；支持电脑端中转或手机端无人值守 | 必须使用私有 HTTPS 目录，严禁公开分享链接 | 异地多机或全自动无人值守 |
-| **Syncthing / GitHub Private Repo** | 纯 P2P 或免费带历史 | 需额外客户端或严格防止误设为 Public 仓库 | 已有对应基础设施的用户 |
+| 模块 | 装在哪台机 | 职责与流量策略 |
+| --- | --- | --- |
+| [keybox-webdav-push](./modules/keybox-webdav-push) | **签发机**（如小米 14） | 默认每 6h 做**纯本地 SHA-256 比对**（未变化 **0 字节网络流量**）；仅当本机 `keybox.xml` 更新且 XML 校验通过时才 `PUT` 上传一次（~5 KB） |
+| [keybox-webdav-pull](./modules/keybox-webdav-pull) | **接收机**（如小米 17 / 天玑 / Tensor） | 默认每 **24h** 轮询一次云端（WebUI 可改），携带 `If-None-Match` (`ETag`)；未变化服务端返回 **`HTTP 304`**（**0 字节正文下载**），有变化才校验 XML 并原子热替换 |
 
-### WebDAV 无感同步模块（Magisk / KernelSU / APatch 通用）
+> 为什么适合坚果云等免费 WebDAV：签发机未变动不发请求，接收机每天仅 1 次 `304` 条件探测，月流量不到 0.1 MB 且不会触发频繁请求限流。
 
-仓库内 [module/](./module) 是一个纯脚本轻量化模块（无 `system/` 挂载、无 Zygisk 注入），用于实现**一次配置、后续长期无感同步**：
-- **后台机制**：`service.sh` 开机等待网络后运行，此后每 **6 小时**自动检查一次（空闲纯 `sleep` 零 CPU，主力机半个月不重启也会自动续签/拉取；开机代理未就绪会在 3 分钟后重试）；
-- **状态可见 & 手动触发**：每次运行自动把时间与结果写回 `module.prop` 的 `description`，打开管理器一眼可见；点管理器原生 **「操作」(`action.sh`)** 按钮可随时手动同步；
-- **零解包、免音量键配置**：支持以下三种部署方式任选其一，无需解包改 zip：
+### 安装与配置（一次配置，后续完全无感）
 
-#### 方式 1：电脑一键免重启热装（推荐，最省事）
-1. 复制 [scripts/keybox_sync.conf.example](./scripts/keybox_sync.conf.example) 为仓库根目录的 `keybox_sync.conf`（已 gitignore），填好私有 HTTPS WebDAV URL / 账号 / 密码。
-2. 连接手机（仅此一次需要 ADB Shell Root），执行：
-   ```powershell
-   # 签发机（如小米 14）：写入 conf (600) + 热装模块 + 立即拉起守护并试跑，无需重启手机
-   .\run.bat webdav --action deploy-issuer
-
-   # 消费机（如小米 17 / 天玑 / Tensor）：写入 conf (600) + 热装模块 + 立即拉起守护并试跑，无需重启手机
-   .\run.bat webdav --action deploy-consumer
-   ```
-   完成后即可拔线，后续全自动在手机后台以 `uid 0` 运行，不再需要电脑或 ADB Shell Root。
-
-#### 方式 2：刷入通用模块 zip + 手机端 WebUI 配置（全程无需电脑连接手机）
-1. 在电脑离线打包通用 zip（不含任何账号密码，无需连接手机）：
-   ```powershell
-   .\run.bat webdav --action build-zip
-   ```
-   输出至 `.local/keybox-webdav-sync.zip`。
-2. 在手机 KernelSU / APatch / Magisk 管理器中刷入 zip（常规重启一次生效）；
-3. 在管理器模块页点击 **WebUI / 打开**，用手机键盘直接填写角色、WebDAV URL、账号、密码并点 **「保存配置」** 与 **「立即同步」**（配置以 `chmod 600` 存入 `/data/adb/keybox_sync.conf`，升级模块不丢失）。
-   - 若不想在多台手机重复输入，也可在电脑打包**个人私有 zip**（仅限自用，严禁外传）：
+1. **安装模块（两种方式等价，任选其一）**：
+   - **电脑免重启热装**（推荐，手机无需重启）：
      ```powershell
-     .\run.bat webdav --action build-zip --embed-config --role consumer
+     .\run.bat install-module push   # 连签发机执行
+     .\run.bat install-module pull   # 连接收机执行
      ```
-
-#### 方式 3：电脑端中转（手机不留任何脚本与密码）
-```powershell
-# 旧机签发并由电脑上传至 WebDAV
-.\run.bat issue-rkp --upload
-# 新机由电脑从 WebDAV 拉取并原子写入 + 热刷新 GMS
-.\run.bat webdav --action pull
-```
-
-> **运行前提说明**：
-> - 手机端模块日常运行由 KernelSU / APatch / Magisk 后台直接以 root 执行，**无需 ADB 也无需开终端**；
-> - **签发机**调用 Google RKP 依赖 [root_tun_route.sh](./scripts/device/root_tun_route.sh) 与代理在线；**消费机**若使用国内直连 WebDAV（如坚果云 / 国内 NAS）则不依赖代理；
-> - 当旧 Keybox 在到期前被提前热替换时，`TEESimulator-RS` / `OhMyKeymint` 自动热重载即可生效，无需重启手机或强杀 GMS（若希望替换时强制清 GMS 缓存，可在 WebUI 勾选「自动清理 GMS 缓存」）。
+   - **或离线打包 zip 刷入**（无需把手机连电脑）：
+     ```powershell
+     .\run.bat build-modules         # 生成 .local/keybox-webdav-push.zip 与 keybox-webdav-pull.zip
+     ```
+     在手机 KernelSU / APatch / Magisk 管理器中分别刷入对应 zip 即可。
+2. **手机端 WebUI 填写 WebDAV 配置（无需解包 zip、无需音量键）**：
+   - 在管理器模块列表点开该模块的 **WebUI**，填写同一份私有 HTTPS WebDAV 文件 URL、用户名、应用密码（以及可选的检查间隔 / Keybox 路径），点击 **「保存配置」**（自动以 `chmod 600` 写入 `/data/adb/`，免重启生效）并点一次 **「检查并推送 / 检查并拉取」** 确认连通即可。
+3. **日常维护**：
+   - 模块后台自动运行（无需电脑、无需 ADB Shell Root、长期不重启也会按周期触发）；
+   - 模块列表的 `description` 会实时显示上次同步时间与结果（如 `[OK 12-19 12:30] 304 unchanged`），点管理器原生 **「操作」(`action.sh`)** 按钮也可随时手动触发一次；
+   - 提前替换未过期的 Keybox 时 `TEESimulator-RS` / `OhMyKeymint` 会自动热重载，无需重启手机。
 
 ### 安全红线
 - **绝不公开泄露私有 `keybox.xml`**（不发群、不传公开 GitHub、不开公开网盘直链）；
-- 本机配置文件 `keybox_sync.conf`、私有打包 zip 与 `.local/` 均已加入 `.gitignore`，手机端 `/data/adb/keybox_sync.conf` 仅 root 可读（`chmod 600`）；
-- 所有写入 `keybox.xml` 的流程均先校验 XML 与证书/私钥结构，再通过同目录临时文件原子 `mv` 覆盖，拉取失败绝不破坏当前有效 Keybox。
+- WebDAV 凭据仅以 `chmod 600` 保存在本机 `/data/adb/keybox_webdav_*.conf` 中，仅 root 可读；
+- 写入 `keybox.xml` 前始终校验 XML 及 PEM 证书/私钥完整并通过同目录临时文件原子 `mv` 覆盖，网络异常绝不破坏当前有效 Keybox。
