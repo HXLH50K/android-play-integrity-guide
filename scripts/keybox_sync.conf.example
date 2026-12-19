@@ -1,4 +1,5 @@
-# Copy to /data/adb/keybox_sync.conf on each device and run: chmod 600 /data/adb/keybox_sync.conf
+# Copy to ./keybox_sync.conf (repo root, gitignored) to use with the PC tool:
+#   run.bat webdav --action pull / push / deploy-issuer / deploy-consumer
 # Never commit real credentials or URLs.
 
 # Full WebDAV file URL (must be HTTPS and private)
@@ -6,7 +7,7 @@ WEBDAV_URL="https://dav.example.com/private/keybox/keybox.xml"
 WEBDAV_USER="your_username"
 WEBDAV_PASS="your_app_password"
 
-# Local target keybox path:
+# Optional override for device target keybox path (leave empty to auto-detect on PC):
 #   TEESimulator-RS / TrickyStore: /data/adb/tricky_store/keybox.xml
 #   OhMyKeymint:                   /data/misc/keystore/omk/keybox.xml
 KEYBOX_TARGET="/data/adb/tricky_store/keybox.xml"

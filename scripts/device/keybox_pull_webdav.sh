@@ -1,5 +1,6 @@
 #!/system/bin/sh
 # Run on consumer devices (e.g. Mi 17 / SM8850) to pull latest private keybox from WebDAV.
+# Deployed via PC tool: run.bat webdav --action deploy-consumer
 # Safe by design: never overwrites local keybox on download or validation failure.
 
 set -eu
@@ -8,6 +9,13 @@ CONF="/data/adb/keybox_sync.conf"
 [ -f "$CONF" ] || { echo "Missing $CONF" >&2; exit 1; }
 # shellcheck source=/dev/null
 . "$CONF"
+
+case "${WEBDAV_URL:-}" in
+    ""|*dav.example.com*)
+        echo "WEBDAV_URL is not configured in $CONF" >&2
+        exit 1
+        ;;
+esac
 
 KEYBOX_TARGET="${KEYBOX_TARGET:-/data/adb/tricky_store/keybox.xml}"
 TARGET_DIR=$(dirname "$KEYBOX_TARGET")
@@ -29,9 +37,13 @@ grep -q "PRIVATE KEY" "$TMP_XML" || {
 }
 
 # Skip replacement if unchanged
-NEW_HASH=$(sha256sum "$TMP_XML" | awk '{print $1}')
+set -- $(sha256sum "$TMP_XML")
+NEW_HASH="$1"
 OLD_HASH=""
-[ -f "$KEYBOX_TARGET" ] && OLD_HASH=$(sha256sum "$KEYBOX_TARGET" | awk '{print $1}')
+if [ -f "$KEYBOX_TARGET" ]; then
+    set -- $(sha256sum "$KEYBOX_TARGET")
+    OLD_HASH="$1"
+fi
 
 if [ "$NEW_HASH" = "$OLD_HASH" ]; then
     echo "Keybox unchanged ($NEW_HASH)."
@@ -39,6 +51,7 @@ if [ "$NEW_HASH" = "$OLD_HASH" ]; then
 fi
 
 # Preserve mode/owner/SELinux label (matters especially for OhMyKeymint)
+mkdir -p "$TARGET_DIR"
 STAGE="$TARGET_DIR/.keybox.xml.tmp.$$"
 cp -f "$TMP_XML" "$STAGE"
 if [ -f "$KEYBOX_TARGET" ]; then
