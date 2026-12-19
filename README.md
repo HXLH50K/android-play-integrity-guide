@@ -49,7 +49,7 @@
 ├── scripts/
 │   ├── pi_tool.py                   # 电脑端主工具（Python 3 标准库，零外部依赖）
 │   └── device/
-│       └── root_tun_route.sh        # Root 流量走 v2rayNG tun0 策略路由守护
+│       └── root_tun_route.sh        # Root 流量走 tun0 策略路由守护
 └── tests/test_pi_tool.py            # 核心检查与模块打包单元测试
 ```
 
@@ -76,7 +76,7 @@
 
 1. **刷入基础模块并重启**：安装 `Zygisk Next` → `TEESimulator-RS`（或 `OhMyKeymint`）→ `Play Integrity Fix [INJECT]` →（旧签发机加装）`Duck ToolBox Lite`，重启并在 Root 管理器中为 **Shell** 授权。
 2. **PIF WebUI 开关核对**：开启 `spoofBuild=true`、`spoofProps=true`、`spoofVendingBuild=true`；**关闭** `spoofProvider=false`（使用 TEE 后端时必关）、`spoofVendingSdk=false`；官方 `releasekey` ROM 关闭 `spoofSignature=false`。
-3. **电脑一键基础配置**（开启手机 v2rayNG 后连接数据线）：
+3. **电脑一键基础配置**（开启代理后连接数据线）：
    ```powershell
    .\run.bat setup
    ```
@@ -91,34 +91,21 @@
 
 ## 3. 解决 Root 模块联网问题（不破坏分应用代理）
 
-### 为什么会失败
-使用 v2rayNG 分应用**白名单模式**（仅代理勾选 App，QQ/微信等国内应用不进 `tun0`）时，系统 `uid 0`（root）不在 `tun0` 的 `ip rule` 白名单中，导致所有 Root 脚本/二进制（`autopif.sh`、`duckd`、`curl`）直连 GitHub / Google 超时或被重置。
+使用分应用白名单代理时，`uid 0`（root）不在 `tun0` 策略路由内，导致 `autopif.sh`、`duckd` 等 Root 模块直连失败。
 
-### 为什么不建议开 v2rayNG Root 模式
-- **白名单模式 + Root 模式**：`uid 0` 仍不会被代理，且 v2rayNG 会强制劫持全机 53 端口 DNS 进内核，容易影响未勾选国内 App 的 DNS 解析。
-- **绕过/全局模式 + Root 模式**：容易把未手动排除的国内 App 送进代理，且 App 异常被杀时残留 `iptables` 规则会导致整机断网。
-
-### 推荐方案：`service.d` 单条策略路由守护（零副作用）
-
-原理：Android `netd` 会在普通 `connect()` 时打默认网口 mark，但不会打 `0x10000`（`explicitlySelected`）和 `0x20000`（`protectedFromVpn`）。在 `tun0` 存在时添加优先级 `13001` 规则：
+[scripts/device/root_tun_route.sh](./scripts/device/root_tun_route.sh) 监听 `tun0` 网卡状态，在代理开启时自动添加一条仅作用于 `uid 0` 的策略路由（关闭代理自动删除），**对所有基于 VPN（`tun0`）的代理软件通用**，且不影响非 Root 应用的分流与局域网流量：
 
 ```sh
 /system/bin/ip rule add priority 13001 from all fwmark 0x0/0x30000 iif lo uidrange 0-0 lookup <tun0_table>
 ```
 
-效果：
-- 仅作用于 `uid 0` 未显式指定网口的流量 → 所有 Root 脚本与二进制（`curl` / `duckd` / `autopif.sh`）**无需代理参数**无缝走 `tun0`；
-- 非 root 应用（QQ/微信等）完全不匹配 `uidrange 0-0`，**100% 直连**；
-- `netd` 代表国内应用发出的显式 DNS 查询带 `0x10000/0x20000` 标记，局域网段也不在 `table tun0` 内，**均不受影响**；
-- 监听 `ip monitor link`（空闲零 CPU），关闭 v2rayNG 后自动删除规则并回退直连，不会断网。
-
 **一键部署 / 卸载**：
 ```powershell
-.\run.bat tun-route          # 自动推送 scripts/device/root_tun_route.sh 至 /data/adb/service.d/ 并立即激活验证
+.\run.bat tun-route          # 推送至 /data/adb/service.d/ 并立即激活验证
 .\run.bat tun-route --remove # 停止守护、清理规则 13001 并删除脚本
 ```
 
-> **KernelSU 踩坑提示**：KSU 执行 `service.d` 默认使用 `ASH_STANDALONE=1 busybox sh`，其内置 `ip` 不支持 `monitor`/`uidrange`，[scripts/device/root_tun_route.sh](./scripts/device/root_tun_route.sh) 内已写死 `/system/bin/ip` 与 `/system/bin/getprop`，且后台 PID 通过外部 `$!` 记录。
+> **提示**：仅开启本地 HTTP/SOCKS 端口（无 `tun0`）无法让不读取代理环境变量的 Root 二进制自动走代理，本脚本依赖 `tun0` 网卡；此外 KernelSU 执行 `service.d` 默认使用内置 `busybox`，脚本内已写死 `/system/bin/ip` 与 `/system/bin/getprop`。
 
 ---
 

@@ -1093,7 +1093,7 @@ def cmd_doctor(device: Device, check_net: bool = True) -> DeviceReport:
         else:
             log_ok(f"root_tun_route: 已安装 ({rule_msg})")
     else:
-        log_warn("root_tun_route: 未部署（使用 v2rayNG 分应用白名单时 Root 模块可能无法联网）")
+        log_warn("root_tun_route: 未部署（使用分应用白名单代理时 Root 模块可能无法联网）")
 
     if report.net_status is not None:
         if report.net_status.startswith("HTTP/"):
@@ -1171,7 +1171,7 @@ def cmd_tun_route(device: Device, remove: bool = False) -> None:
         if kv.get("ROUTE"):
             log_info(f"uid 0 路由探测: {kv['ROUTE']}")
     elif "UP" not in kv.get("TUN", ""):
-        log_info("当前未检测到开启的 tun0（VPN 未开启），开启 v2rayNG 后会自动注入规则 13001。")
+        log_info("当前未检测到开启的 tun0（VPN 未开启），开启 VPN 代理后会自动注入规则 13001。")
     else:
         log_warn("检测到 tun0 在线但规则 13001 暂未生效，请检查手机端 VPN 路由表。")
 

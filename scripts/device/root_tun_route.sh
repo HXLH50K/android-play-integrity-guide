@@ -1,8 +1,8 @@
 #!/system/bin/sh
 # Place at: /data/adb/service.d/root_tun_route.sh (chmod 755)
 # Deployed automatically via PC tool: run.bat tun-route
-# Route unmarked uid 0 (root) traffic through v2rayNG tun0 when VPN is active.
-# Leaves non-root apps (e.g. QQ/WeChat), LAN, and netd explicit/protected sockets untouched.
+# Route unmarked uid 0 (root) traffic through active VPN tun0 interface.
+# Leaves non-root apps, LAN, and netd explicit/protected sockets untouched.
 
 IP=/system/bin/ip
 GETPROP=/system/bin/getprop
