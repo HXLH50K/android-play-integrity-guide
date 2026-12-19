@@ -64,8 +64,10 @@ acquire_lock() {
 }
 
 RESP_TMP="/data/local/tmp/.kb_push_resp_$$"
+ERR_TMP="/data/local/tmp/.kb_push_err_$$"
+SRC_TMP="/data/local/tmp/.kb_push_src_$$"
 cleanup() {
-    rm -f "$RESP_TMP"
+    rm -f "$RESP_TMP" "$ERR_TMP" "$SRC_TMP"
     rm -rf "$LOCK_DIR"
     trim_log
 }
@@ -80,10 +82,19 @@ find_curl() {
     command -v curl 2>/dev/null || return 1
 }
 
+find_busybox() {
+    for b in /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox /data/adb/magisk/busybox; do
+        [ -x "$b" ] && { echo "$b"; return 0; }
+    done
+    command -v busybox 2>/dev/null || return 1
+}
+
 WEBDAV_URL=""
 WEBDAV_USER=""
 WEBDAV_PASS=""
 KEYBOX_PATH=""
+NETWORK_MODE="direct"
+PROXY_URL=""
 
 load_config() {
     if [ ! -f "$CONF" ]; then
@@ -107,6 +118,8 @@ load_config() {
                     WEBDAV_USER) WEBDAV_USER="$v" ;;
                     WEBDAV_PASS) WEBDAV_PASS="$v" ;;
                     KEYBOX_PATH) KEYBOX_PATH="$v" ;;
+                    NETWORK_MODE) NETWORK_MODE="$v" ;;
+                    PROXY_URL) PROXY_URL="$v" ;;
                 esac
                 ;;
         esac
@@ -175,29 +188,77 @@ CURL=$(find_curl) || {
     exit 1
 }
 
-HTTP_CODE=$("$CURL" -sS --connect-timeout 10 -m 30 \
-    -u "${WEBDAV_USER}:${WEBDAV_PASS}" \
-    -T "$TARGET" \
-    -o "$RESP_TMP" \
-    -w '%{http_code}' \
-    "$WEBDAV_URL" 2>"${RESP_TMP}.err") || {
-    ERR_MSG=$(tail -n 2 "${RESP_TMP}.err" 2>/dev/null | tr '\n' ' ')
-    rm -f "${RESP_TMP}.err"
-    log_msg "WebDAV PUT network error: $ERR_MSG"
+BUSYBOX=$(find_busybox || true)
+run_curl() {
+    if [ "$NETWORK_MODE" = "proxy" ] && [ -n "$PROXY_URL" ]; then
+        "$CURL" -x "$PROXY_URL" "$@"
+    elif [ "$NETWORK_MODE" = "direct" ] && [ -n "$BUSYBOX" ]; then
+        # Drop uid to 2000 (gid 3003=inet) to bypass uid 0 root_tun_route (tun0)
+        "$BUSYBOX" setuidgid 2000:3003 "$CURL" "$@"
+    else
+        "$CURL" "$@"
+    fi
+}
+
+UPLOAD_FILE="$TARGET"
+if [ "$NETWORK_MODE" = "direct" ] && [ -n "$BUSYBOX" ]; then
+    cp -f "$TARGET" "$SRC_TMP"
+    chown 2000:2000 "$SRC_TMP"
+    chmod 600 "$SRC_TMP"
+    UPLOAD_FILE="$SRC_TMP"
+fi
+
+do_put() {
+    : > "$RESP_TMP"
+    : > "$ERR_TMP"
+    if [ "$NETWORK_MODE" = "direct" ] && [ -n "$BUSYBOX" ]; then
+        chown 2000:2000 "$RESP_TMP" "$ERR_TMP"
+        chmod 600 "$RESP_TMP" "$ERR_TMP"
+    fi
+    run_curl -sS --connect-timeout 10 -m 30 \
+        -u "${WEBDAV_USER}:${WEBDAV_PASS}" \
+        -T "$UPLOAD_FILE" \
+        -o "$RESP_TMP" \
+        -w '%{http_code}' \
+        "$WEBDAV_URL" 2>"$ERR_TMP"
+}
+
+HTTP_CODE=$(do_put)
+CURL_RC=$?
+
+if [ "$CURL_RC" -ne 0 ]; then
+    ERR_MSG=$(tail -n 2 "$ERR_TMP" 2>/dev/null | tr '\n' ' ')
+    log_msg "WebDAV PUT network error ($NETWORK_MODE): $ERR_MSG"
     update_desc "[ERR $(now_short)] PUT network error (will retry)."
     exit 1
-}
-rm -f "${RESP_TMP}.err"
+fi
+
+# Auto-create missing parent folder via MKCOL once if server returns 404/409
+if [ "$HTTP_CODE" = "404" ] || [ "$HTTP_CODE" = "409" ]; then
+    PARENT_URL="${WEBDAV_URL%/*}/"
+    if [ "$PARENT_URL" != "$WEBDAV_URL" ]; then
+        log_msg "Parent folder may not exist (HTTP $HTTP_CODE); trying MKCOL $PARENT_URL..."
+        run_curl -sS --connect-timeout 10 -m 20 -u "${WEBDAV_USER}:${WEBDAV_PASS}" -X MKCOL "$PARENT_URL" >/dev/null 2>&1 || true
+        HTTP_CODE=$(do_put)
+    fi
+fi
 
 case "$HTTP_CODE" in
     200|201|204)
         printf '%s\n' "$CUR_HASH" > "$STATE_FILE"
-        log_msg "Uploaded $TARGET ($SHORT_HASH) -> HTTP $HTTP_CODE."
+        log_msg "Uploaded $TARGET ($SHORT_HASH) via $NETWORK_MODE -> HTTP $HTTP_CODE."
         update_desc "[OK $(now_short)] uploaded ($SHORT_HASH)."
         exit 0
         ;;
     *)
-        log_msg "WebDAV PUT failed: HTTP $HTTP_CODE"
+        DETAIL=$(tr '\r\n' '  ' < "$RESP_TMP" 2>/dev/null | cut -c1-180)
+        HINT=""
+        case "$DETAIL" in
+            *OperationNotAllowed*)
+                HINT=" (Hint: Jianguoyun forbids uploading directly to /dav/ root; use a subfolder like /dav/keybox/keybox.xml)"
+                ;;
+        esac
+        log_msg "WebDAV PUT failed ($NETWORK_MODE): HTTP $HTTP_CODE ${DETAIL}${HINT}"
         update_desc "[ERR $(now_short)] PUT HTTP $HTTP_CODE (see WebUI log)."
         exit 1
         ;;

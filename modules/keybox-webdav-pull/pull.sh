@@ -83,11 +83,20 @@ find_curl() {
     command -v curl 2>/dev/null || return 1
 }
 
+find_busybox() {
+    for b in /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox /data/adb/magisk/busybox; do
+        [ -x "$b" ] && { echo "$b"; return 0; }
+    done
+    command -v busybox 2>/dev/null || return 1
+}
+
 WEBDAV_URL=""
 WEBDAV_USER=""
 WEBDAV_PASS=""
 KEYBOX_PATH=""
 AUTO_RELOAD_GMS="0"
+NETWORK_MODE="direct"
+PROXY_URL=""
 
 load_config() {
     if [ ! -f "$CONF" ]; then
@@ -112,6 +121,8 @@ load_config() {
                     WEBDAV_PASS) WEBDAV_PASS="$v" ;;
                     KEYBOX_PATH) KEYBOX_PATH="$v" ;;
                     AUTO_RELOAD_GMS) AUTO_RELOAD_GMS="$v" ;;
+                    NETWORK_MODE) NETWORK_MODE="$v" ;;
+                    PROXY_URL) PROXY_URL="$v" ;;
                 esac
                 ;;
         esac
@@ -183,19 +194,38 @@ CURL=$(find_curl) || {
     exit 1
 }
 
+BUSYBOX=$(find_busybox || true)
+run_curl() {
+    if [ "$NETWORK_MODE" = "proxy" ] && [ -n "$PROXY_URL" ]; then
+        "$CURL" -x "$PROXY_URL" "$@"
+    elif [ "$NETWORK_MODE" = "direct" ] && [ -n "$BUSYBOX" ]; then
+        "$BUSYBOX" setuidgid 2000:3003 "$CURL" "$@"
+    else
+        "$CURL" "$@"
+    fi
+}
+
+: > "$TMP_XML"
+: > "$HDR_TMP"
+: > "$ERR_TMP"
+if [ "$NETWORK_MODE" = "direct" ] && [ -n "$BUSYBOX" ]; then
+    chown 2000:2000 "$TMP_XML" "$HDR_TMP" "$ERR_TMP"
+    chmod 600 "$TMP_XML" "$HDR_TMP" "$ERR_TMP"
+fi
+
 LAST_ETAG=""
 if [ "$FORCE" -ne 1 ] && [ -f "$TARGET" ] && [ -f "$ETAG_FILE" ]; then
     LAST_ETAG=$(cat "$ETAG_FILE" 2>/dev/null | tr -d '\r\n' || true)
 fi
 
 if [ -n "$LAST_ETAG" ]; then
-    HTTP_CODE=$("$CURL" -sS --connect-timeout 10 -m 30 \
+    HTTP_CODE=$(run_curl -sS --connect-timeout 10 -m 30 \
         -u "${WEBDAV_USER}:${WEBDAV_PASS}" \
         -H "If-None-Match: $LAST_ETAG" \
         -D "$HDR_TMP" -o "$TMP_XML" -w '%{http_code}' \
         "$WEBDAV_URL" 2>"$ERR_TMP")
 else
-    HTTP_CODE=$("$CURL" -sS --connect-timeout 10 -m 30 \
+    HTTP_CODE=$(run_curl -sS --connect-timeout 10 -m 30 \
         -u "${WEBDAV_USER}:${WEBDAV_PASS}" \
         -D "$HDR_TMP" -o "$TMP_XML" -w '%{http_code}' \
         "$WEBDAV_URL" 2>"$ERR_TMP")
@@ -204,19 +234,20 @@ CURL_RC=$?
 
 if [ "$CURL_RC" -ne 0 ]; then
     ERR_MSG=$(tail -n 2 "$ERR_TMP" 2>/dev/null | tr '\n' ' ')
-    log_msg "WebDAV GET network error: $ERR_MSG"
+    log_msg "WebDAV GET network error ($NETWORK_MODE): $ERR_MSG"
     update_desc "[ERR $(now_short)] GET network error (will retry)."
     exit 1
 fi
 
 if [ "$HTTP_CODE" = "304" ]; then
-    log_msg "Cloud keybox unchanged (HTTP 304, 0 bytes downloaded)."
+    log_msg "Cloud keybox unchanged via $NETWORK_MODE (HTTP 304, 0 bytes downloaded)."
     update_desc "[OK $(now_short)] 304 unchanged (0 bytes)."
     exit 0
 fi
 
 if [ "$HTTP_CODE" != "200" ]; then
-    log_msg "WebDAV GET failed: HTTP $HTTP_CODE (keeping existing keybox)."
+    DETAIL=$(tr '\r\n' '  ' < "$TMP_XML" 2>/dev/null | cut -c1-160)
+    log_msg "WebDAV GET failed ($NETWORK_MODE): HTTP $HTTP_CODE $DETAIL"
     update_desc "[ERR $(now_short)] GET HTTP $HTTP_CODE (see WebUI log)."
     exit 1
 fi

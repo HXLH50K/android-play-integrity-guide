@@ -15,7 +15,8 @@
   h1 { font-size:17px; margin:0 0 6px; }
   .muted { font-size:13px; color:var(--muted); word-break:break-word; }
   label { display:block; font-size:12px; color:var(--muted); margin:10px 0 4px; }
-  input { width:100%; padding:9px 10px; border:1px solid var(--border); border-radius:8px; background:var(--bg); color:var(--fg); font-size:14px; }
+  input, select { width:100%; padding:9px 10px; border:1px solid var(--border); border-radius:8px; background:var(--bg); color:var(--fg); font-size:14px; }
+  .hint { font-size:11px; color:var(--muted); margin-top:4px; }
   .btns { display:flex; flex-wrap:wrap; gap:8px; margin-top:14px; }
   button { flex:1; min-width:96px; padding:10px; border:1px solid var(--border); border-radius:8px; background:var(--card); color:var(--fg); font-size:14px; font-weight:500; cursor:pointer; }
   button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
@@ -32,13 +33,26 @@
 
   <div class="card">
     <label for="url">WebDAV 文件完整 URL（HTTPS）</label>
-    <input id="url" type="url" placeholder="https://dav.jianguoyun.com/dav/private/keybox.xml" autocomplete="off">
+    <input id="url" type="url" placeholder="https://dav.jianguoyun.com/dav/keybox/keybox.xml" autocomplete="off">
+    <div class="hint">坚果云需使用二级子目录（如 /dav/keybox/keybox.xml），不可直接上传到 /dav/ 根目录。</div>
 
     <label for="user">WebDAV 用户名</label>
     <input id="user" type="text" autocomplete="off">
 
     <label for="pass">WebDAV 密码 / 应用密码</label>
     <input id="pass" type="password" autocomplete="off">
+
+    <label for="netMode">网络 / 代理模式</label>
+    <select id="netMode">
+      <option value="direct">直连（默认，绕过 root_tun_route / tun0 代理）</option>
+      <option value="system">跟随 Root 路由（使用系统 / tun0 代理）</option>
+      <option value="proxy">自定义代理（HTTP / SOCKS5）</option>
+    </select>
+
+    <div id="proxyWrap" style="display:none">
+      <label for="proxy">自定义代理地址</label>
+      <input id="proxy" type="text" placeholder="http://127.0.0.1:10809 或 socks5h://127.0.0.1:10808" autocomplete="off">
+    </div>
 
     <label for="hours">本地哈希检查间隔（小时，未变化不产生任何网络流量）</label>
     <input id="hours" type="number" min="1" value="6">
@@ -101,6 +115,8 @@ function parseKv(text) {
   return kv;
 }
 function setBusy(b) { for (const id of ['btnSave','btnRun','btnForce','btnLog']) $(id).disabled = b; }
+function toggleProxy() { $('proxyWrap').style.display = $('netMode').value === 'proxy' ? '' : 'none'; }
+$('netMode').addEventListener('change', toggleProxy);
 
 async function refresh() {
   try {
@@ -119,9 +135,12 @@ async function init() {
       $('url').value = kv.WEBDAV_URL || '';
       $('user').value = kv.WEBDAV_USER || '';
       $('pass').value = kv.WEBDAV_PASS || '';
+      $('netMode').value = kv.NETWORK_MODE || 'direct';
+      $('proxy').value = kv.PROXY_URL || '';
       $('hours').value = kv.CHECK_INTERVAL_HOURS || '6';
       $('path').value = kv.KEYBOX_PATH || '';
     }
+    toggleProxy();
     await refresh();
   } catch (e) { $('status').textContent = e.message; }
 }
@@ -133,6 +152,8 @@ $('btnSave').onclick = async () => {
     `WEBDAV_URL=${url}`,
     `WEBDAV_USER=${user}`,
     `WEBDAV_PASS=${pass}`,
+    `NETWORK_MODE=${$('netMode').value}`,
+    `PROXY_URL=${$('proxy').value.trim()}`,
     `CHECK_INTERVAL_HOURS=${Math.max(1, parseInt($('hours').value, 10) || 6)}`,
     `KEYBOX_PATH=${$('path').value.trim()}`,
     ''
