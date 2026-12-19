@@ -34,9 +34,12 @@
   </div>
 
   <div class="card">
-    <label for="url">WebDAV 文件完整 URL（HTTPS）</label>
-    <input id="url" type="url" placeholder="https://dav.jianguoyun.com/dav/keybox/keybox.xml" autocomplete="off">
-    <div class="hint">需与签发机填写一致（坚果云需使用二级子目录，如 /dav/keybox/keybox.xml）。</div>
+    <label for="baseUrl">WebDAV 服务器地址（HTTPS）</label>
+    <input id="baseUrl" type="url" placeholder="https://dav.jianguoyun.com/dav/" autocomplete="off">
+
+    <label for="dir">远程文件夹路径（文件名固定为 keybox.xml）</label>
+    <input id="dir" type="text" placeholder="keybox" value="keybox" autocomplete="off">
+    <div id="urlPreview" class="hint">实际目标: -</div>
 
     <label for="user">WebDAV 用户名</label>
     <input id="user" type="text" autocomplete="off">
@@ -122,7 +125,23 @@ function parseKv(text) {
 }
 function setBusy(b) { for (const id of ['btnSave','btnRun','btnForce','btnLog']) $(id).disabled = b; }
 function toggleProxy() { $('proxyWrap').style.display = $('netMode').value === 'proxy' ? '' : 'none'; }
+function updatePreview() {
+  const base = $('baseUrl').value.trim().replace(/\/+$/, '');
+  const dir = $('dir').value.trim().replace(/^\/+|\/+$/g, '');
+  $('urlPreview').textContent = base
+    ? ('实际目标: ' + base + (dir ? '/' + dir : '') + '/keybox.xml')
+    : '实际目标: (请填写 WebDAV 地址)';
+}
+function splitLegacyUrl(u) {
+  const clean = u.replace(/\/+$/, '').replace(/\/keybox\.xml$/i, '');
+  const m = clean.match(/^(https?:\/\/[^/]+\/dav)(?:\/(.*))?$/i);
+  if (m) return { base: m[1] + '/', dir: m[2] || 'keybox' };
+  const idx = clean.lastIndexOf('/');
+  return idx > 8 ? { base: clean.slice(0, idx + 1), dir: clean.slice(idx + 1) } : { base: clean + '/', dir: 'keybox' };
+}
 $('netMode').addEventListener('change', toggleProxy);
+$('baseUrl').addEventListener('input', updatePreview);
+$('dir').addEventListener('input', updatePreview);
 
 async function refresh() {
   try {
@@ -138,7 +157,14 @@ async function init() {
     const res = await exec(`[ -f ${CONF} ] && base64 ${CONF} || true`);
     if (res.stdout.trim()) {
       const kv = parseKv(fromB64(res.stdout));
-      $('url').value = kv.WEBDAV_URL || '';
+      if (kv.WEBDAV_BASE_URL) {
+        $('baseUrl').value = kv.WEBDAV_BASE_URL;
+        $('dir').value = kv.WEBDAV_DIR !== undefined ? kv.WEBDAV_DIR : 'keybox';
+      } else if (kv.WEBDAV_URL) {
+        const sp = splitLegacyUrl(kv.WEBDAV_URL);
+        $('baseUrl').value = sp.base;
+        $('dir').value = sp.dir;
+      }
       $('user').value = kv.WEBDAV_USER || '';
       $('pass').value = kv.WEBDAV_PASS || '';
       $('netMode').value = kv.NETWORK_MODE || 'direct';
@@ -148,15 +174,18 @@ async function init() {
       $('reload').checked = kv.AUTO_RELOAD_GMS === '1';
     }
     toggleProxy();
+    updatePreview();
     await refresh();
   } catch (e) { $('status').textContent = e.message; }
 }
 
 $('btnSave').onclick = async () => {
-  const url = $('url').value.trim(), user = $('user').value.trim(), pass = $('pass').value;
-  if (!url || !user || !pass) { $('msg').textContent = '请完整填写 URL、用户名和密码。'; return; }
+  const baseUrl = $('baseUrl').value.trim(), dir = $('dir').value.trim().replace(/^\/+|\/+$/g, '');
+  const user = $('user').value.trim(), pass = $('pass').value;
+  if (!baseUrl || !user || !pass) { $('msg').textContent = '请完整填写 WebDAV 地址、用户名和密码。'; return; }
   const b64 = toB64([
-    `WEBDAV_URL=${url}`,
+    `WEBDAV_BASE_URL=${baseUrl}`,
+    `WEBDAV_DIR=${dir}`,
     `WEBDAV_USER=${user}`,
     `WEBDAV_PASS=${pass}`,
     `NETWORK_MODE=${$('netMode').value}`,

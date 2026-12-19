@@ -89,12 +89,31 @@ find_busybox() {
     command -v busybox 2>/dev/null || return 1
 }
 
+WEBDAV_BASE_URL=""
+WEBDAV_DIR=""
 WEBDAV_URL=""
 WEBDAV_USER=""
 WEBDAV_PASS=""
 KEYBOX_PATH=""
 NETWORK_MODE="direct"
 PROXY_URL=""
+
+build_webdav_url() {
+    if [ -n "$WEBDAV_BASE_URL" ]; then
+        base="${WEBDAV_BASE_URL%/}"
+        dir=$(printf '%s' "$WEBDAV_DIR" | sed 's|^/*||; s|/*$||')
+        if [ -n "$dir" ]; then
+            WEBDAV_URL="${base}/${dir}/keybox.xml"
+        else
+            WEBDAV_URL="${base}/keybox.xml"
+        fi
+    elif [ -n "$WEBDAV_URL" ]; then
+        case "$WEBDAV_URL" in
+            *.xml) ;;
+            *) WEBDAV_URL="${WEBDAV_URL%/}/keybox.xml" ;;
+        esac
+    fi
+}
 
 load_config() {
     if [ ! -f "$CONF" ]; then
@@ -114,6 +133,8 @@ load_config() {
                     \'*\') v=${v#\'}; v=${v%\'} ;;
                 esac
                 case "$k" in
+                    WEBDAV_BASE_URL) WEBDAV_BASE_URL="$v" ;;
+                    WEBDAV_DIR) WEBDAV_DIR="$v" ;;
                     WEBDAV_URL) WEBDAV_URL="$v" ;;
                     WEBDAV_USER) WEBDAV_USER="$v" ;;
                     WEBDAV_PASS) WEBDAV_PASS="$v" ;;
@@ -125,6 +146,7 @@ load_config() {
         esac
     done < "$CONF"
 
+    build_webdav_url
     if [ -z "$WEBDAV_URL" ] || [ -z "$WEBDAV_USER" ] || [ -z "$WEBDAV_PASS" ]; then
         log_msg "Incomplete WebDAV config in $CONF."
         update_desc "[WARN $(now_short)] Incomplete WebDAV config. Open WebUI."
@@ -233,13 +255,26 @@ if [ "$CURL_RC" -ne 0 ]; then
     exit 1
 fi
 
-# Auto-create missing parent folder via MKCOL once if server returns 404/409
+# Auto-create missing parent folder(s) via MKCOL if server returns 404/409
 if [ "$HTTP_CODE" = "404" ] || [ "$HTTP_CODE" = "409" ]; then
-    PARENT_URL="${WEBDAV_URL%/*}/"
-    if [ "$PARENT_URL" != "$WEBDAV_URL" ]; then
-        log_msg "Parent folder may not exist (HTTP $HTTP_CODE); trying MKCOL $PARENT_URL..."
-        run_curl -sS --connect-timeout 10 -m 20 -u "${WEBDAV_USER}:${WEBDAV_PASS}" -X MKCOL "$PARENT_URL" >/dev/null 2>&1 || true
+    if [ -n "$WEBDAV_BASE_URL" ] && [ -n "$WEBDAV_DIR" ]; then
+        cur="${WEBDAV_BASE_URL%/}"
+        dir_clean=$(printf '%s' "$WEBDAV_DIR" | sed 's|^/*||; s|/*$||')
+        old_ifs="$IFS"
+        IFS="/"
+        for seg in $dir_clean; do
+            [ -n "$seg" ] || continue
+            cur="${cur}/${seg}"
+            run_curl -sS --connect-timeout 10 -m 20 -u "${WEBDAV_USER}:${WEBDAV_PASS}" -X MKCOL "${cur}/" >/dev/null 2>&1 || true
+        done
+        IFS="$old_ifs"
         HTTP_CODE=$(do_put)
+    else
+        PARENT_URL="${WEBDAV_URL%/*}/"
+        if [ "$PARENT_URL" != "$WEBDAV_URL" ]; then
+            run_curl -sS --connect-timeout 10 -m 20 -u "${WEBDAV_USER}:${WEBDAV_PASS}" -X MKCOL "$PARENT_URL" >/dev/null 2>&1 || true
+            HTTP_CODE=$(do_put)
+        fi
     fi
 fi
 

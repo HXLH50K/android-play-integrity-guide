@@ -90,6 +90,8 @@ find_busybox() {
     command -v busybox 2>/dev/null || return 1
 }
 
+WEBDAV_BASE_URL=""
+WEBDAV_DIR=""
 WEBDAV_URL=""
 WEBDAV_USER=""
 WEBDAV_PASS=""
@@ -97,6 +99,23 @@ KEYBOX_PATH=""
 AUTO_RELOAD_GMS="0"
 NETWORK_MODE="direct"
 PROXY_URL=""
+
+build_webdav_url() {
+    if [ -n "$WEBDAV_BASE_URL" ]; then
+        base="${WEBDAV_BASE_URL%/}"
+        dir=$(printf '%s' "$WEBDAV_DIR" | sed 's|^/*||; s|/*$||')
+        if [ -n "$dir" ]; then
+            WEBDAV_URL="${base}/${dir}/keybox.xml"
+        else
+            WEBDAV_URL="${base}/keybox.xml"
+        fi
+    elif [ -n "$WEBDAV_URL" ]; then
+        case "$WEBDAV_URL" in
+            *.xml) ;;
+            *) WEBDAV_URL="${WEBDAV_URL%/}/keybox.xml" ;;
+        esac
+    fi
+}
 
 load_config() {
     if [ ! -f "$CONF" ]; then
@@ -116,6 +135,8 @@ load_config() {
                     \'*\') v=${v#\'}; v=${v%\'} ;;
                 esac
                 case "$k" in
+                    WEBDAV_BASE_URL) WEBDAV_BASE_URL="$v" ;;
+                    WEBDAV_DIR) WEBDAV_DIR="$v" ;;
                     WEBDAV_URL) WEBDAV_URL="$v" ;;
                     WEBDAV_USER) WEBDAV_USER="$v" ;;
                     WEBDAV_PASS) WEBDAV_PASS="$v" ;;
@@ -127,6 +148,8 @@ load_config() {
                 ;;
         esac
     done < "$CONF"
+
+    build_webdav_url
 
     if [ -z "$WEBDAV_URL" ] || [ -z "$WEBDAV_USER" ] || [ -z "$WEBDAV_PASS" ]; then
         log_msg "Incomplete WebDAV config in $CONF."
