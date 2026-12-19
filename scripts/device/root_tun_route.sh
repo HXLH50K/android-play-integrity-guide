@@ -18,6 +18,7 @@ if [ -f "$PIDFILE" ]; then
     fi
 fi
 
+exec </dev/null >/dev/null 2>&1
 (
     until [ "$("$GETPROP" sys.boot_completed)" = "1" ]; do
         sleep 2
@@ -76,5 +77,5 @@ fi
         sleep 3
         sync_rule
     done
-) </dev/null >/dev/null 2>&1 &
+) &
 echo $! > "$PIDFILE"

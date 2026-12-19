@@ -10,12 +10,14 @@ import argparse
 import base64
 import datetime
 import hashlib
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import uuid
 import xml.etree.ElementTree as ET
@@ -741,7 +743,7 @@ def cmd_build_modules(out_dir: Optional[str] = None, kinds: Optional[Sequence[st
     return built
 
 
-def cmd_install_module(device: Device, kind: str) -> None:
+def build_module_tar_bytes(kind: str) -> bytes:
     if kind not in MODULE_SPECS:
         raise ToolError(f"未知模块类型: {kind}（可选: push / pull）")
     spec = MODULE_SPECS[kind]
@@ -749,26 +751,63 @@ def cmd_install_module(device: Device, kind: str) -> None:
     if not src_dir.is_dir():
         raise ToolError(f"找不到模块源码目录: {src_dir}")
 
-    remote_dir = f"/data/adb/modules/{spec['id']}"
     module_files = [
-        ("module.prop", "644"),
-        (spec["entry_script"], "755"),
-        ("service.sh", "755"),
-        ("action.sh", "755"),
-        ("uninstall.sh", "755"),
-        ("webroot/index.html", "644"),
+        ("module.prop", 0o644),
+        (spec["entry_script"], 0o755),
+        ("service.sh", 0o755),
+        ("action.sh", 0o755),
+        ("uninstall.sh", 0o755),
+        ("webroot/index.html", 0o644),
     ]
-    log_info(f"正在免重启热装 {spec['label']} -> {remote_dir} ...")
-    for rel, mode in module_files:
-        src = src_dir / rel
-        if not src.is_file():
-            raise ToolError(f"缺少模块文件: {src}")
-        device.push_root_file(src.read_bytes(), f"{remote_dir}/{rel}", mode=mode, normalize_lf=True)
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        for rel, mode in module_files:
+            src = src_dir / rel
+            if not src.is_file():
+                raise ToolError(f"缺少模块文件: {src}")
+            payload = normalize_lf_bytes(src.read_bytes())
+            ti = tarfile.TarInfo(name=rel)
+            ti.size = len(payload)
+            ti.mode = mode
+            tf.addfile(ti, io.BytesIO(payload))
+    return buf.getvalue()
 
-    device.root_shell(f"rm -f {remote_dir}/disable {remote_dir}/remove", timeout=10)
-    svc_res = device.root_shell(f"/system/bin/sh {remote_dir}/service.sh", timeout=20)
-    if svc_res.returncode != 0:
-        raise ToolError(f"启动后台守护失败: {(svc_res.stderr or svc_res.stdout).strip()}")
+
+def cmd_install_module(device: Device, kind: str) -> None:
+    if kind not in MODULE_SPECS:
+        raise ToolError(f"未知模块类型: {kind}（可选: push / pull）")
+    spec = MODULE_SPECS[kind]
+    remote_dir = f"/data/adb/modules/{spec['id']}"
+    tar_bytes = build_module_tar_bytes(kind)
+
+    token = uuid.uuid4().hex[:12]
+    remote_tar = f"/data/local/tmp/.pi_mod_{token}.tar"
+    local_tar = None
+    log_info(f"正在免重启热装 {spec['label']} -> {remote_dir} ...")
+    try:
+        with tempfile.NamedTemporaryFile(mode="wb", delete=False, suffix=".tar") as fh:
+            fh.write(tar_bytes)
+            local_tar = fh.name
+        push_res = device.adb.run(["-s", device.serial, "push", local_tar, remote_tar], timeout=30)
+        if push_res.returncode != 0:
+            raise ToolError(f"推送模块包失败: {(push_res.stderr or push_res.stdout).strip()}")
+
+        install_cmd = (
+            f"mkdir -p {remote_dir}/webroot && "
+            f"/system/bin/tar -xf {remote_tar} -C {remote_dir} && "
+            f"chmod 755 {remote_dir}/{spec['entry_script']} {remote_dir}/service.sh "
+            f"{remote_dir}/action.sh {remote_dir}/uninstall.sh && "
+            f"chmod 644 {remote_dir}/module.prop {remote_dir}/webroot/index.html && "
+            f"rm -f {remote_dir}/disable {remote_dir}/remove {remote_tar} && "
+            f"/system/bin/sh {remote_dir}/service.sh"
+        )
+        res = device.root_shell(install_cmd, timeout=20)
+        if res.returncode != 0:
+            device.root_shell(f"rm -f {remote_tar}", timeout=10)
+            raise ToolError(f"安装并启动模块失败: {(res.stderr or res.stdout).strip()}")
+    finally:
+        if local_tar and os.path.exists(local_tar):
+            os.unlink(local_tar)
 
     log_ok(f"免重启热装完成: {remote_dir}")
     log_info("请在手机 KernelSU / APatch 模块页点开此模块的 WebUI，填写 WebDAV URL / 用户名 / 密码并保存即可。")

@@ -307,21 +307,28 @@ class KeyboxAndConfigTests(unittest.TestCase):
             ("push", "keybox_webdav_push", "push.sh"),
             ("pull", "keybox_webdav_pull", "pull.sh"),
         ):
-            pushed = []
+            adb_calls = []
             cmds = []
-            dev = pt.Device(pt.AdbClient("adb"), pt.AdbDeviceEntry("SER1", "device"))
+
+            def fake_run(args, timeout=30):
+                adb_calls.append(list(args))
+                return pt.RunResult(0, "", "")
+
+            adb = pt.AdbClient("adb")
+            dev = pt.Device(adb, pt.AdbDeviceEntry("SER1", "device"))
             with (
-                mock.patch.object(dev, "push_root_file", side_effect=lambda data, path, mode="644", **kw: pushed.append((path, mode))),
+                mock.patch.object(adb, "run", side_effect=fake_run),
                 mock.patch.object(dev, "root_shell", side_effect=lambda cmd, timeout=30: (cmds.append(cmd), pt.RunResult(0, "ok", ""))[1]),
             ):
                 pt.cmd_install_module(dev, kind)
 
-            paths = dict(pushed)
+            self.assertEqual(len(adb_calls), 1)
+            self.assertEqual(adb_calls[0][2], "push")
+            self.assertEqual(len(cmds), 1)
             remote_dir = f"/data/adb/modules/{mod_id}"
-            self.assertEqual(paths[f"{remote_dir}/{script_name}"], "755")
-            self.assertEqual(paths[f"{remote_dir}/service.sh"], "755")
-            self.assertEqual(paths[f"{remote_dir}/webroot/index.html"], "644")
-            self.assertTrue(any(f"{remote_dir}/service.sh" in c for c in cmds))
+            self.assertIn(f"/system/bin/tar -xf ", cmds[0])
+            self.assertIn(f"{remote_dir}/{script_name}", cmds[0])
+            self.assertIn(f"/system/bin/sh {remote_dir}/service.sh", cmds[0])
 
 
 if __name__ == "__main__":
