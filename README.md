@@ -124,9 +124,23 @@
 
 ## 4. 分场景方案：只有新机（如小米 17）vs 有可用旧机（如小米 14）
 
-高通早期平台（如骁龙 8 Gen 3 / SM8650，小米 14）的 KeyMint TA 允许通过 `Duck ToolBox` 的 `Device RKP Issuer` 用软件密钥走 `CSR_V2` 向 Google RKP 服务器签发**本机私有 14 天 RKP Keybox**；而**骁龙 8 Elite Gen 5（SM8850，小米 17 系列）等新平台已在固件中封堵该接口**（`CSR_V2` 返回 `invalid payload length`，且 KeyMint v3+ 已移除 RKP v1）。
+先区分两个常被混淆的概念：
+- **使用（消费）`keybox.xml`：不挑芯片**。RKP 证书链仅绑定公钥哈希（不含序列号/IMEI/机型），且 `TEESimulator-RS` / `OhMyKeymint` 在用户态拦截 Keystore2，因此**高通、联发科（天玑）、Tensor、Exynos 等任意已 Root 机型均可直接导入使用**同一份 `keybox.xml`。
+- **本机自签私有 RKP Keybox：严格受芯片代际与 KeyMint TA 固件补丁限制**。
 
-### 场景 A：手头有可自签 RKP 的旧设备（如小米 14 / SM8650）—— 最优解
+### 代表性 SoC 代际分界速查
+
+| 平台 / 代表性 SoC | 能否**使用** Keybox | 能否**本机自签** RKP | 分界线与说明 |
+| --- | --- | --- | --- |
+| **高通 骁龙 8 Gen 1 / 8+ Gen 1 / 8 Gen 2**<br>（SM8450 / SM8475 / SM8550） | 可以 | **大多可用**（视固件补丁） | 可走 `CSR_V2` 或 PureSoft `HBK=0` 传统 `V1 AIDL` / `v1-native` 路径（更早如 SM8250 等无 RKP/CSR_V2 多不支持） |
+| **高通 骁龙 8 Gen 3 / 7+ Gen 3**<br>（SM8650 / SM7675，如小米 14） | 可以 | **关键分界代：看 TA 固件** | **可用/不可用分界线**：未合入高通新版 TA 补丁的固件（如实测小米 14）可走 `CSR_V2` 稳定签发；已打补丁的新版 ROM（如部分一加 SM8650/SM7675）会报 TA `-18` 被拒 |
+| **高通 骁龙 8 Elite / 8 Elite Gen 5**<br>（SM8750 / SM8850，如小米 17 系列） | 可以 | **不可用** | 新平台固件已封堵软件公钥 `CSR_V2`（典型报错 `-18` 或 `invalid payload length`），且 KeyMint v3+ 已移除旧 V1 路径 |
+| **联发科 天玑系列**<br>（天玑 8300 / 9200 / 9300 / 9400 / 9500 等） | 可以 | **常规工具不可用 / 实验性** | 无高通 `/dev/smcinvoke` 接口；`Duck ToolBox` 仅含针对极少数零 `HBK` 固件的实验性 `V1 AIDL` 适配（实机通用性未验证），个别机型虽存在早期引导链 TEE 漏洞但门槛极高，建议当作**消费机**使用 |
+| **Google Tensor / 三星 Exynos / 其它非高通** | 可以 | **不可用** | 无高通 KeyMint TA 接口，无法用 `Duck ToolBox` 本机签发，作为**消费机**直接导入现成 `keybox.xml` 即可 |
+
+> **实测为准**：同代高通机型因厂商 TA 固件补丁版本不同结果会有差异，装好 Duck ToolBox Lite 后直接执行 `.\run.bat issue-rkp` 即可确认本机是否可签发。
+
+### 场景 A：手头有可自签 RKP 的旧设备（如未打补丁的 SM8650 / SM8550）—— 最优解
 
 将旧设备作为**个人私有 RKP 签发机**（有效期约 14 天，不与全网共享，几乎无吊销风险）：
 - **双机同时插电脑（最快捷）**：
@@ -140,7 +154,7 @@
 
 > 经验提醒：Google RKP 后端对单台设备 30 天内签发次数有限额，正常每 11–13 天签发一次即可，不要频繁重复测试签发。
 
-### 场景 B：只有小米 17（SM8850 等无法自签的新机）
+### 场景 B：只有无法自签的机型（如骁龙 8 Elite / 8 Elite Gen 5、天玑、Tensor 等）
 
 1. **公开未吊销 RKP 池（最省事，适合日常追求三绿）**
    - 推荐将底层后端换为 [OhMyKeymint](https://github.com/qwq233/OhMyKeymint) + [omk-keybox-updater](https://github.com/D3SOX/microg-play-store-workarounds/tree/master/modules/omk-keybox-updater)：自动拉取公开源、校验 Google 根证书/有效期/CRL 并提供到期前提醒。
