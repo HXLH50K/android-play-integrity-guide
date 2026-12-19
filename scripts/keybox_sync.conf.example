@@ -1,16 +1,25 @@
-# Copy to ./keybox_sync.conf (repo root, gitignored) to use with the PC tool:
-#   run.bat webdav --action pull / push / deploy-issuer / deploy-consumer
+# Copy to ./keybox_sync.conf (repo root, gitignored) for PC tool / module hot-deploy / zip build:
+#   run.bat webdav --action pull | push | deploy-issuer | deploy-consumer | build-zip
 # Never commit real credentials or URLs.
+
+# Device role when deployed as module: consumer (pull) or issuer (RKP provision + push)
+ROLE="consumer"
 
 # Full WebDAV file URL (must be HTTPS and private)
 WEBDAV_URL="https://dav.example.com/private/keybox/keybox.xml"
 WEBDAV_USER="your_username"
 WEBDAV_PASS="your_app_password"
 
-# Optional override for device target keybox path (leave empty to auto-detect on PC):
+# Optional override for device target keybox path (leave empty to auto-detect):
 #   TEESimulator-RS / TrickyStore: /data/adb/tricky_store/keybox.xml
 #   OhMyKeymint:                   /data/misc/keystore/omk/keybox.xml
-KEYBOX_TARGET="/data/adb/tricky_store/keybox.xml"
+KEYBOX_TARGET=""
 
 # Renew interval in days for the issuer device (RKP certs last ~13-14 days)
 RENEW_INTERVAL_DAYS=11
+
+# Background check interval in hours for the on-device module daemon
+CHECK_INTERVAL_HOURS=6
+
+# Set to 1 to also clear GMS DroidGuard cache after replacing keybox automatically
+AUTO_RELOAD_GMS=0

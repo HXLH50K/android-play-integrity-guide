@@ -21,12 +21,16 @@ import urllib.error
 import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEVICE_SCRIPTS_DIR = Path(__file__).resolve().parent / "device"
+MODULE_SRC_DIR = REPO_ROOT / "module"
+MODULE_ID = "keybox_webdav_sync"
+MODULE_REMOTE_DIR = f"/data/adb/modules/{MODULE_ID}"
 
 TRICKY_DIR = "/data/adb/tricky_store"
 TRICKY_KEYBOX = "/data/adb/tricky_store/keybox.xml"
@@ -35,7 +39,6 @@ OMK_DIR = "/data/misc/keystore/omk"
 OMK_KEYBOX = "/data/misc/keystore/omk/keybox.xml"
 SERVICE_D_DIR = "/data/adb/service.d"
 TUN_ROUTE_REMOTE = "/data/adb/service.d/root_tun_route.sh"
-SYNC_SERVICE_REMOTE = "/data/adb/service.d/keybox_sync_service.sh"
 DUCKCTL_REMOTE = "/data/adb/modules/duck-toolbox-lite/bin/duckctl.sh"
 PIF_DIR = "/data/adb/modules/playintegrityfix"
 
@@ -693,8 +696,11 @@ class WebDavConfig:
     url: str
     user: str
     password: str
+    role: str = "consumer"
     keybox_target: str = ""
     renew_interval_days: int = 11
+    check_interval_hours: int = 6
+    auto_reload_gms: bool = False
     source_path: Optional[Path] = None
 
 
@@ -747,18 +753,73 @@ def load_webdav_config(explicit: Optional[str] = None) -> WebDavConfig:
 
     days_raw = kv.get("RENEW_INTERVAL_DAYS", "11").strip()
     try:
-        renew_days = int(days_raw) if days_raw else 11
+        renew_days = max(1, int(days_raw)) if days_raw else 11
     except ValueError:
         renew_days = 11
+
+    hours_raw = kv.get("CHECK_INTERVAL_HOURS", "6").strip()
+    try:
+        check_hours = max(1, int(hours_raw)) if hours_raw else 6
+    except ValueError:
+        check_hours = 6
+
+    role = kv.get("ROLE", "consumer").strip().lower() or "consumer"
+    if role not in ("consumer", "issuer"):
+        role = "consumer"
 
     return WebDavConfig(
         url=url,
         user=user,
         password=password,
+        role=role,
         keybox_target=kv.get("KEYBOX_TARGET", "").strip(),
         renew_interval_days=renew_days,
+        check_interval_hours=check_hours,
+        auto_reload_gms=kv.get("AUTO_RELOAD_GMS", "0").strip() == "1",
         source_path=path,
     )
+
+
+def render_device_conf(cfg: WebDavConfig, role: Optional[str] = None) -> bytes:
+    effective_role = role or cfg.role or "consumer"
+    lines = [
+        f"ROLE={effective_role}",
+        f"WEBDAV_URL={cfg.url}",
+        f"WEBDAV_USER={cfg.user}",
+        f"WEBDAV_PASS={cfg.password}",
+        f"KEYBOX_TARGET={cfg.keybox_target}",
+        f"RENEW_INTERVAL_DAYS={cfg.renew_interval_days}",
+        f"CHECK_INTERVAL_HOURS={cfg.check_interval_hours}",
+        f"AUTO_RELOAD_GMS={'1' if cfg.auto_reload_gms else '0'}",
+        "",
+    ]
+    return "\n".join(lines).encode("utf-8")
+
+
+def build_module_zip(out_path: Path, embed_config: Optional[bytes] = None) -> Path:
+    if not MODULE_SRC_DIR.is_dir():
+        raise ToolError(f"找不到模块源码目录: {MODULE_SRC_DIR}")
+
+    exec_names = {"update-binary", "customize.sh", "uninstall.sh", "sync.sh", "service.sh", "action.sh"}
+    out_path = out_path.expanduser()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for file_path in sorted(MODULE_SRC_DIR.rglob("*")):
+            if not file_path.is_file():
+                continue
+            rel = file_path.relative_to(MODULE_SRC_DIR).as_posix()
+            data = normalize_lf_bytes(file_path.read_bytes())
+            info = zipfile.ZipInfo(rel)
+            mode = 0o755 if file_path.name in exec_names else 0o644
+            info.external_attr = (0o100000 | mode) << 16
+            zf.writestr(info, data)
+        if embed_config is not None:
+            info = zipfile.ZipInfo("keybox_sync.conf")
+            info.external_attr = (0o100000 | 0o600) << 16
+            zf.writestr(info, normalize_lf_bytes(embed_config))
+
+    return out_path
 
 
 def _webdav_auth_header(cfg: WebDavConfig) -> str:
@@ -1484,13 +1545,88 @@ def cmd_sync_usb(
     log_ok(f"已完成向 {len(targets)} 台设备的 Keybox USB 同步。")
 
 
+def hot_deploy_module(
+    device: Device,
+    cfg: WebDavConfig,
+    role: str,
+    run_now: bool = True,
+) -> None:
+    if not MODULE_SRC_DIR.is_dir():
+        raise ToolError(f"找不到模块源码目录: {MODULE_SRC_DIR}")
+
+    log_info(f"正在写入手机配置 /data/adb/keybox_sync.conf (ROLE={role}, chmod 600) ...")
+    device.push_root_file(render_device_conf(cfg, role=role), "/data/adb/keybox_sync.conf", mode="600", normalize_lf=True)
+
+    module_files = [
+        ("module.prop", "644"),
+        ("sync.sh", "755"),
+        ("service.sh", "755"),
+        ("action.sh", "755"),
+        ("uninstall.sh", "755"),
+        ("webroot/index.html", "644"),
+    ]
+    log_info(f"正在免重启热装模块至 {MODULE_REMOTE_DIR} ...")
+    for rel, mode in module_files:
+        src = MODULE_SRC_DIR / rel
+        if not src.is_file():
+            raise ToolError(f"缺少模块文件: {src}")
+        device.push_root_file(src.read_bytes(), f"{MODULE_REMOTE_DIR}/{rel}", mode=mode, normalize_lf=True)
+
+    # Remove disabled/remove flags and any legacy standalone scripts from earlier versions
+    device.root_shell(
+        f"rm -f {MODULE_REMOTE_DIR}/disable {MODULE_REMOTE_DIR}/remove "
+        "/data/adb/service.d/keybox_sync_service.sh /data/adb/rkp_issuer_webdav.sh /data/adb/keybox_pull_webdav.sh",
+        timeout=15,
+    )
+
+    log_info("正在立即拉起后台守护进程（无需重启手机）...")
+    svc_res = device.root_shell(f"/system/bin/sh {MODULE_REMOTE_DIR}/service.sh", timeout=20)
+    if svc_res.returncode != 0:
+        raise ToolError(f"启动后台守护失败: {(svc_res.stderr or svc_res.stdout).strip()}")
+
+    if run_now:
+        log_info("正在执行首次同步验证 ...")
+        run_res = device.root_shell(f"/system/bin/sh {MODULE_REMOTE_DIR}/sync.sh", timeout=90)
+        if run_res.stdout.strip():
+            print(run_res.stdout.strip())
+        if run_res.returncode != 0:
+            err = (run_res.stderr or run_res.stdout).strip()
+            log_warn(f"首次同步未成功（守护已运行，后续会按周期自动重试）: {err}")
+        else:
+            log_ok("首次同步验证通过！")
+
+    log_ok(
+        f"免重启热装完成: {MODULE_REMOTE_DIR}（已入驻 KSU/APatch/Magisk 模块列表，支持 WebUI 配置与 Action 手动触发，每 {cfg.check_interval_hours} 小时自动检查）。"
+    )
+
+
+def cmd_webdav_build_zip(
+    out_file: Optional[str] = None,
+    embed_config: bool = False,
+    config_path: Optional[str] = None,
+    role: Optional[str] = None,
+) -> Path:
+    default_name = "keybox-webdav-sync-private.zip" if embed_config else "keybox-webdav-sync.zip"
+    target = Path(out_file) if out_file else (REPO_ROOT / ".local" / default_name)
+    embedded_bytes: Optional[bytes] = None
+    if embed_config:
+        cfg = load_webdav_config(config_path)
+        embedded_bytes = render_device_conf(cfg, role=role)
+    built = build_module_zip(target, embed_config=embedded_bytes)
+    if embed_config:
+        log_ok(f"已打包个人私有模块 zip（内含配置，切勿外传）: {built}")
+    else:
+        log_ok(f"已打包通用可刷入模块 zip（刷入后在 KernelSU/APatch WebUI 中填写配置）: {built}")
+    return built
+
+
 def cmd_webdav(
     device: Device,
     action: str,
     config_path: Optional[str] = None,
     local_file: Optional[str] = None,
     reload_gms: bool = True,
-    autostart: bool = True,
+    run_now: bool = True,
     force: bool = False,
 ) -> None:
     cfg = load_webdav_config(config_path)
@@ -1526,27 +1662,8 @@ def cmd_webdav(
         return
 
     if action in ("deploy-issuer", "deploy-consumer"):
-        assert cfg.source_path is not None
-        log_info("正在将配置文件推送到手机 /data/adb/keybox_sync.conf (chmod 600) ...")
-        device.push_root_file(
-            cfg.source_path.read_bytes(),
-            "/data/adb/keybox_sync.conf",
-            mode="600",
-            normalize_lf=True,
-        )
-        script_name = "rkp_issuer_webdav.sh" if action == "deploy-issuer" else "keybox_pull_webdav.sh"
-        local_script = DEVICE_SCRIPTS_DIR / script_name
-        remote_script = f"/data/adb/{script_name}"
-        log_info(f"正在推送设备端脚本 {script_name} -> {remote_script} ...")
-        device.push_root_file(local_script.read_bytes(), remote_script, mode="755", normalize_lf=True)
-
-        if autostart:
-            svc_script = DEVICE_SCRIPTS_DIR / "keybox_sync_service.sh"
-            log_info(f"正在推送开机自动触发器 -> {SYNC_SERVICE_REMOTE} ...")
-            device.push_root_file(svc_script.read_bytes(), SYNC_SERVICE_REMOTE, mode="755", normalize_lf=True)
-            log_ok("已部署手机端 WebDAV 自动同步（开机联网后自动检查执行，日志位于 /data/local/tmp/keybox_sync.log）。")
-        else:
-            log_ok(f"已部署 {remote_script}（未启用开机触发，可按需手动或通过 cron 调用）。")
+        role = "issuer" if action == "deploy-issuer" else "consumer"
+        hot_deploy_module(device, cfg, role=role, run_now=run_now)
         return
 
     raise ToolError(f"未知的 webdav action: {action}")
@@ -1630,11 +1747,12 @@ def run_interactive_menu(
                 prov = input("同步前是否在源机重新签发一次新 RKP? [y/N]: ").strip().lower() == "y"
                 cmd_sync_usb(adb, provision=prov, reload_gms=True, non_interactive=False)
             elif choice == "8":
-                print("  [a] 从 WebDAV 拉取并安装到当前手机（推荐，手机不存密码）")
+                print("  [a] 从 WebDAV 拉取并安装到当前手机（电脑中转，手机不存密码）")
                 print("  [b] 从当前手机读取 Keybox 并上传到 WebDAV")
-                print("  [c] 部署手机端 WebDAV 自动签发（签发机，含开机自启）")
-                print("  [d] 部署手机端 WebDAV 自动拉取（消费机，含开机自启）")
-                sub = input("请选择 [a/b/c/d]: ").strip().lower()
+                print("  [c] 免重启热装自动同步模块（签发机：自动续签 + WebUI + Action）")
+                print("  [d] 免重启热装自动同步模块（消费机：自动拉取 + WebUI + Action）")
+                print("  [e] 打包可刷入 Magisk/KSU 模块 zip（支持内嵌配置或刷后 WebUI 填写）")
+                sub = input("请选择 [a/b/c/d/e]: ").strip().lower()
                 action_map = {
                     "a": "pull",
                     "b": "push",
@@ -1643,6 +1761,13 @@ def run_interactive_menu(
                 }
                 if sub in action_map:
                     cmd_webdav(device, action_map[sub], config_path=config_path)
+                elif sub == "e":
+                    embed = input("是否把本机 keybox_sync.conf 内嵌进私有 zip? [y/N]: ").strip().lower() == "y"
+                    role_val = None
+                    if embed:
+                        r = input("内嵌角色 [consumer/issuer，默认 consumer]: ").strip().lower()
+                        role_val = "issuer" if r == "issuer" else "consumer"
+                    cmd_webdav_build_zip(embed_config=embed, config_path=config_path, role=role_val)
                 else:
                     log_warn("无效选项，已返回主菜单。")
             elif choice == "9":
@@ -1719,17 +1844,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_usb.add_argument("--provision", action="store_true", help="同步前先在源设备重新签发新 RKP Keybox")
     p_usb.add_argument("--no-reload", action="store_true", help="同步后不在目标机清理 GMS 缓存")
 
-    p_dav = sub.add_parser("webdav", parents=[sub_common], help="WebDAV 拉取/上传 或 一键部署手机端自动同步")
+    p_dav = sub.add_parser("webdav", parents=[sub_common], help="WebDAV 同步 / 免重启热装模块 / 打包可刷入 zip")
     p_dav.add_argument(
         "--action",
         required=True,
-        choices=["pull", "push", "deploy-issuer", "deploy-consumer"],
-        help="pull=电脑拉取推手机 | push=手机读出传WebDAV | deploy-issuer/consumer=部署手机端自动同步",
+        choices=["pull", "push", "deploy-issuer", "deploy-consumer", "build-zip"],
+        help="pull/push=电脑中转 | deploy-issuer/consumer=免重启热装模块 | build-zip=打包可刷入模块 zip",
     )
     p_dav.add_argument("--file", help="配合 --action push 时，直接上传指定本地 keybox.xml")
     p_dav.add_argument("--force", action="store_true", help="配合 pull 时强制覆盖相同哈希的 keybox")
     p_dav.add_argument("--no-reload", action="store_true", help="配合 pull 时跳过 GMS 热刷新")
-    p_dav.add_argument("--no-autostart", action="store_true", help="配合 deploy-* 时不部署开机触发器")
+    p_dav.add_argument("--no-run", action="store_true", help="配合 deploy-* 时跳过部署后的首次同步测试")
+    p_dav.add_argument("--embed-config", action="store_true", help="配合 build-zip 时将本地 keybox_sync.conf 内嵌进私有 zip")
+    p_dav.add_argument("--role", choices=["consumer", "issuer"], help="配合 build-zip --embed-config 指定设备角色")
+    p_dav.add_argument("--out", help="配合 build-zip 指定输出 zip 路径（默认 .local/keybox-webdav-sync*.zip）")
 
     sub.add_parser("reload-gms", parents=[sub_common], help="清理 TEE 持久密钥与 GMS DroidGuard 缓存并重启 GMS / Play 商店")
 
@@ -1742,6 +1870,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        # Offline action: building the flashable module zip does not require ADB or a connected device
+        if args.command == "webdav" and args.action == "build-zip":
+            cmd_webdav_build_zip(
+                out_file=args.out,
+                embed_config=args.embed_config,
+                config_path=args.config,
+                role=args.role,
+            )
+            return 0
+
         adb_path = find_adb(args.adb)
         adb = AdbClient(adb_path, verbose=args.verbose)
 
@@ -1803,7 +1941,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 config_path=args.config,
                 local_file=args.file,
                 reload_gms=not args.no_reload,
-                autostart=not args.no_autostart,
+                run_now=not args.no_run,
                 force=args.force,
             )
         elif args.command == "reload-gms":
