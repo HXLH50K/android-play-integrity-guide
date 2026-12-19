@@ -282,11 +282,15 @@ class KeyboxAndConfigTests(unittest.TestCase):
         self.assertEqual(a2.serial, "SER1")
         self.assertTrue(a2.non_interactive)
 
-    def test_build_push_and_pull_module_zips(self) -> None:
+    def test_build_all_three_module_zips(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             built = pt.cmd_build_modules(out_dir=td)
-            self.assertEqual(len(built), 2)
-            for kind, expected_script in (("push", "push.sh"), ("pull", "pull.sh")):
+            self.assertEqual(len(built), 3)
+            for kind, expected_script, expect_webui in (
+                ("tun", "route.sh", False),
+                ("push", "push.sh", True),
+                ("pull", "pull.sh", True),
+            ):
                 zp = Path(td) / pt.MODULE_SPECS[kind]["zip"]
                 self.assertTrue(zp.is_file())
                 with zipfile.ZipFile(zp, "r") as zf:
@@ -296,7 +300,10 @@ class KeyboxAndConfigTests(unittest.TestCase):
                     self.assertIn("service.sh", names)
                     self.assertIn("action.sh", names)
                     self.assertIn(expected_script, names)
-                    self.assertIn("webroot/index.html", names)
+                    if expect_webui:
+                        self.assertIn("webroot/index.html", names)
+                    else:
+                        self.assertNotIn("webroot/index.html", names)
                     for n in names:
                         self.assertNotIn(b"\r", zf.read(n), f"CR found in {kind} zip entry {n}")
                     mode = (zf.getinfo(expected_script).external_attr >> 16) & 0o777
@@ -304,6 +311,7 @@ class KeyboxAndConfigTests(unittest.TestCase):
 
     def test_install_module_hot_deploys_and_starts_service(self) -> None:
         for kind, mod_id, script_name in (
+            ("tun", "root_tun_route", "route.sh"),
             ("push", "keybox_webdav_push", "push.sh"),
             ("pull", "keybox_webdav_pull", "pull.sh"),
         ):
@@ -326,7 +334,7 @@ class KeyboxAndConfigTests(unittest.TestCase):
             self.assertEqual(adb_calls[0][2], "push")
             self.assertEqual(len(cmds), 1)
             remote_dir = f"/data/adb/modules/{mod_id}"
-            self.assertIn(f"/system/bin/tar -xf ", cmds[0])
+            self.assertIn("/system/bin/tar -xf ", cmds[0])
             self.assertIn(f"{remote_dir}/{script_name}", cmds[0])
             self.assertIn(f"/system/bin/sh {remote_dir}/service.sh", cmds[0])
 

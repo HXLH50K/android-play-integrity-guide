@@ -1,0 +1,6 @@
+id=root_tun_route
+name=Root TUN Route
+version=v1.0.0
+versionCode=100
+author=android-play-integrity-guide
+description=Route unmarked uid 0 (root) traffic through active VPN tun0. Tap Action to pause/resume.

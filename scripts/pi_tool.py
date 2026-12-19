@@ -27,15 +27,23 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEVICE_SCRIPTS_DIR = Path(__file__).resolve().parent / "device"
 MODULES_SRC_DIR = REPO_ROOT / "modules"
 
 MODULE_SPECS = {
+    "tun": {
+        "dir": "root-tun-route",
+        "id": "root_tun_route",
+        "zip": "root-tun-route.zip",
+        "entry_script": "route.sh",
+        "has_webui": False,
+        "label": "Root TUN 路由模块 (root-tun-route)",
+    },
     "push": {
         "dir": "keybox-webdav-push",
         "id": "keybox_webdav_push",
         "zip": "keybox-webdav-push.zip",
         "entry_script": "push.sh",
+        "has_webui": True,
         "label": "签发机推送模块 (keybox-webdav-push)",
     },
     "pull": {
@@ -43,6 +51,7 @@ MODULE_SPECS = {
         "id": "keybox_webdav_pull",
         "zip": "keybox-webdav-pull.zip",
         "entry_script": "pull.sh",
+        "has_webui": True,
         "label": "接收机拉取模块 (keybox-webdav-pull)",
     },
 }
@@ -52,8 +61,7 @@ TRICKY_KEYBOX = "/data/adb/tricky_store/keybox.xml"
 TRICKY_TARGET = "/data/adb/tricky_store/target.txt"
 OMK_DIR = "/data/misc/keystore/omk"
 OMK_KEYBOX = "/data/misc/keystore/omk/keybox.xml"
-SERVICE_D_DIR = "/data/adb/service.d"
-TUN_ROUTE_REMOTE = "/data/adb/service.d/root_tun_route.sh"
+TUN_ROUTE_LEGACY = "/data/adb/service.d/root_tun_route.sh"
 DUCKCTL_REMOTE = "/data/adb/modules/duck-toolbox-lite/bin/duckctl.sh"
 PIF_DIR = "/data/adb/modules/playintegrityfix"
 
@@ -706,13 +714,22 @@ def format_keybox_summary(info: KeyboxInfo) -> str:
 
 def build_module_zip(kind: str, out_dir: Path) -> Path:
     if kind not in MODULE_SPECS:
-        raise ToolError(f"未知模块类型: {kind}（可选: push / pull）")
+        raise ToolError(f"未知模块类型: {kind}（可选: tun / push / pull）")
     spec = MODULE_SPECS[kind]
     src_dir = MODULES_SRC_DIR / spec["dir"]
     if not src_dir.is_dir():
         raise ToolError(f"找不到模块源码目录: {src_dir}")
 
-    exec_names = {"update-binary", "customize.sh", "uninstall.sh", "push.sh", "pull.sh", "service.sh", "action.sh"}
+    exec_names = {
+        "update-binary",
+        "customize.sh",
+        "uninstall.sh",
+        "route.sh",
+        "push.sh",
+        "pull.sh",
+        "service.sh",
+        "action.sh",
+    }
     out_dir = out_dir.expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / spec["zip"]
@@ -733,19 +750,19 @@ def build_module_zip(kind: str, out_dir: Path) -> Path:
 
 def cmd_build_modules(out_dir: Optional[str] = None, kinds: Optional[Sequence[str]] = None) -> List[Path]:
     target_dir = Path(out_dir) if out_dir else (REPO_ROOT / ".local")
-    selected = list(kinds) if kinds else ["push", "pull"]
+    selected = list(kinds) if kinds else ["tun", "push", "pull"]
     built: List[Path] = []
     for kind in selected:
         zp = build_module_zip(kind, target_dir)
         log_ok(f"已打包 {MODULE_SPECS[kind]['label']}: {zp}")
         built.append(zp)
-    log_info("刷入手机后，在 KernelSU / APatch 模块列表点「WebUI」填写 WebDAV 配置即可。")
+    log_info("刷入手机后：root-tun-route 零配置生效；push/pull 在 KernelSU / APatch 模块列表点「WebUI」填写配置。")
     return built
 
 
 def build_module_tar_bytes(kind: str) -> bytes:
     if kind not in MODULE_SPECS:
-        raise ToolError(f"未知模块类型: {kind}（可选: push / pull）")
+        raise ToolError(f"未知模块类型: {kind}（可选: tun / push / pull）")
     spec = MODULE_SPECS[kind]
     src_dir = MODULES_SRC_DIR / spec["dir"]
     if not src_dir.is_dir():
@@ -757,8 +774,10 @@ def build_module_tar_bytes(kind: str) -> bytes:
         ("service.sh", 0o755),
         ("action.sh", 0o755),
         ("uninstall.sh", 0o755),
-        ("webroot/index.html", 0o644),
     ]
+    if spec["has_webui"]:
+        module_files.append(("webroot/index.html", 0o644))
+
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tf:
         for rel, mode in module_files:
@@ -775,7 +794,7 @@ def build_module_tar_bytes(kind: str) -> bytes:
 
 def cmd_install_module(device: Device, kind: str) -> None:
     if kind not in MODULE_SPECS:
-        raise ToolError(f"未知模块类型: {kind}（可选: push / pull）")
+        raise ToolError(f"未知模块类型: {kind}（可选: tun / push / pull）")
     spec = MODULE_SPECS[kind]
     remote_dir = f"/data/adb/modules/{spec['id']}"
     tar_bytes = build_module_tar_bytes(kind)
@@ -792,13 +811,20 @@ def cmd_install_module(device: Device, kind: str) -> None:
         if push_res.returncode != 0:
             raise ToolError(f"推送模块包失败: {(push_res.stderr or push_res.stdout).strip()}")
 
+        mkdir_part = f"mkdir -p {remote_dir}/webroot" if spec["has_webui"] else f"mkdir -p {remote_dir}"
+        chmod644_part = (
+            f"chmod 644 {remote_dir}/module.prop {remote_dir}/webroot/index.html"
+            if spec["has_webui"]
+            else f"chmod 644 {remote_dir}/module.prop"
+        )
+        extra_rm = f" {TUN_ROUTE_LEGACY}" if kind == "tun" else ""
         install_cmd = (
-            f"mkdir -p {remote_dir}/webroot && "
+            f"{mkdir_part} && "
             f"/system/bin/tar -xf {remote_tar} -C {remote_dir} && "
             f"chmod 755 {remote_dir}/{spec['entry_script']} {remote_dir}/service.sh "
             f"{remote_dir}/action.sh {remote_dir}/uninstall.sh && "
-            f"chmod 644 {remote_dir}/module.prop {remote_dir}/webroot/index.html && "
-            f"rm -f {remote_dir}/disable {remote_dir}/remove {remote_tar} && "
+            f"{chmod644_part} && "
+            f"rm -f {remote_dir}/disable {remote_dir}/remove {remote_tar}{extra_rm} && "
             f"/system/bin/sh {remote_dir}/service.sh"
         )
         res = device.root_shell(install_cmd, timeout=20)
@@ -810,7 +836,10 @@ def cmd_install_module(device: Device, kind: str) -> None:
             os.unlink(local_tar)
 
     log_ok(f"免重启热装完成: {remote_dir}")
-    log_info("请在手机 KernelSU / APatch 模块页点开此模块的 WebUI，填写 WebDAV URL / 用户名 / 密码并保存即可。")
+    if spec["has_webui"]:
+        log_info("请在手机 KernelSU / APatch 模块页点开此模块的 WebUI，填写 WebDAV 地址/文件夹/凭据并保存即可。")
+    else:
+        log_info("零配置已生效，可在手机模块页点「操作 (Action)」随时暂停/恢复或查看 uid 0 路由。")
 
 
 # ---------------------------------------------------------------------------
@@ -882,7 +911,12 @@ if [ -f /data/adb/modules/playintegrityfix/pif.prop ]; then
     echo "PIF_MODEL=$(sed -n 's/^MODEL=//p' /data/adb/modules/playintegrityfix/pif.prop | head -n 1)"
 fi
 
-[ -x /data/adb/service.d/root_tun_route.sh ] && echo "TUN_SCRIPT=1" || echo "TUN_SCRIPT=0"
+if ([ -x /data/adb/modules/root_tun_route/service.sh ] && [ ! -f /data/adb/modules/root_tun_route/disable ]) || [ -x /data/adb/service.d/root_tun_route.sh ]; then
+    echo "TUN_SCRIPT=1"
+else
+    echo "TUN_SCRIPT=0"
+fi
+[ -f /data/adb/.root_tun_route.paused ] && echo "TUN_PAUSED=1" || echo "TUN_PAUSED=0"
 if /system/bin/ip link show dev tun0 2>/dev/null | grep -q "UP"; then
     echo "TUN0_UP=1"
 else
@@ -1119,7 +1153,7 @@ def cmd_doctor(device: Device, check_net: bool = True) -> DeviceReport:
 
 def cmd_tun_route(device: Device, remove: bool = False) -> None:
     if remove:
-        log_info("正在停止并移除 root_tun_route.sh ...")
+        log_info("正在停止并移除 root_tun_route 模块与规则 ...")
         remove_script = (
             "PIDFILE=/dev/.root_tun_route.pid\n"
             'if [ -f "$PIDFILE" ]; then\n'
@@ -1133,27 +1167,18 @@ def cmd_tun_route(device: Device, remove: bool = False) -> None:
             "fi\n"
             "/system/bin/ip rule del priority 13001 2>/dev/null || true\n"
             "/system/bin/ip -6 rule del priority 13001 2>/dev/null || true\n"
-            f"rm -f {TUN_ROUTE_REMOTE}\n"
+            f"rm -rf /data/adb/modules/root_tun_route /data/adb/.root_tun_route.paused {TUN_ROUTE_LEGACY}\n"
         )
         res = device.run_root_script(remove_script, timeout=20)
         if res.returncode != 0:
             raise ToolError(f"移除失败: {(res.stderr or res.stdout).strip()}")
-        log_ok("已清理 priority 13001 规则并移除 root_tun_route.sh。")
+        log_ok("已清理 priority 13001 规则并移除 root_tun_route。")
         return
 
-    src = DEVICE_SCRIPTS_DIR / "root_tun_route.sh"
-    if not src.is_file():
-        raise ToolError(f"缺少设备脚本模板: {src}")
-
-    log_info(f"正在推送 {src.name} -> {TUN_ROUTE_REMOTE} ...")
-    device.push_root_file(src.read_bytes(), TUN_ROUTE_REMOTE, mode="755", normalize_lf=True)
-
-    log_info("正在立即启动守护并验证路由规则 ...")
-    res = device.root_shell(f"/system/bin/sh {TUN_ROUTE_REMOTE} && sleep 1", timeout=20)
-    if res.returncode != 0:
-        raise ToolError(f"启动 root_tun_route.sh 失败: {(res.stderr or res.stdout).strip()}")
+    cmd_install_module(device, "tun")
 
     verify = device.root_shell(
+        'sleep 1; '
         'echo "RULE=$(/system/bin/ip rule show priority 13001 2>/dev/null)"; '
         'echo "ROUTE=$(/system/bin/ip route get 1.1.1.1 uid 0 2>/dev/null | head -n 1)"; '
         'echo "TUN=$(/system/bin/ip link show dev tun0 2>/dev/null | head -n 1)"',
@@ -1165,7 +1190,6 @@ def cmd_tun_route(device: Device, remove: bool = False) -> None:
             k, v = line.split("=", 1)
             kv[k] = v.strip()
 
-    log_ok(f"已部署至 {TUN_ROUTE_REMOTE}（重启后自动生效）。")
     if kv.get("RULE"):
         log_ok(f"策略路由已激活: {kv['RULE']}")
         if kv.get("ROUTE"):
@@ -1510,7 +1534,7 @@ def run_interactive_menu(
         print("  5. 本机签发私有 RKP Keybox (适用于可签发高通旧机)")
         print("  6. 安装本地 keybox.xml 并热刷新 GMS")
         print("  7. 双机 USB 直连同步 Keybox (源机 -> 目标机)")
-        print("  8. WebDAV 同步模块 (免重启热装 push/pull 或打包 zip)")
+        print("  8. KSU/Magisk 模块管理 (免重启热装 tun/push/pull 或打包三个 zip)")
         print("  9. 清理 GMS DroidGuard 缓存并热重载 (修复 -100)")
         print("  s. 切换目标设备")
         print("  0. 退出")
@@ -1554,15 +1578,18 @@ def run_interactive_menu(
                 prov = input("同步前是否在源机重新签发一次新 RKP? [y/N]: ").strip().lower() == "y"
                 cmd_sync_usb(adb, provision=prov, reload_gms=True, non_interactive=False)
             elif choice == "8":
-                print("  [a] 免重启热装 签发机推送模块 (keybox-webdav-push)")
-                print("  [b] 免重启热装 接收机拉取模块 (keybox-webdav-pull)")
-                print("  [c] 打包两个可刷入 zip 至 .local/ (push + pull)")
-                sub = input("请选择 [a/b/c]: ").strip().lower()
+                print("  [a] 免重启热装 Root TUN 路由模块 (root-tun-route)")
+                print("  [b] 免重启热装 签发机推送模块 (keybox-webdav-push)")
+                print("  [c] 免重启热装 接收机拉取模块 (keybox-webdav-pull)")
+                print("  [d] 打包全部三个可刷入 zip 至 .local/ (tun + push + pull)")
+                sub = input("请选择 [a/b/c/d]: ").strip().lower()
                 if sub == "a":
-                    cmd_install_module(device, "push")
+                    cmd_tun_route(device, remove=False)
                 elif sub == "b":
-                    cmd_install_module(device, "pull")
+                    cmd_install_module(device, "push")
                 elif sub == "c":
+                    cmd_install_module(device, "pull")
+                elif sub == "d":
                     cmd_build_modules()
                 else:
                     log_warn("无效选项，已返回主菜单。")
@@ -1637,12 +1664,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_usb.add_argument("--provision", action="store_true", help="同步前先在源设备重新签发新 RKP Keybox")
     p_usb.add_argument("--no-reload", action="store_true", help="同步后不在目标机清理 GMS 缓存")
 
-    p_bm = sub.add_parser("build-modules", parents=[sub_common], help="离线打包两个 KSU/Magisk 模块 zip（push + pull）")
+    p_bm = sub.add_parser("build-modules", parents=[sub_common], help="离线打包三个 KSU/Magisk 模块 zip（tun + push + pull）")
     p_bm.add_argument("--out-dir", help="输出目录（默认 .local/）")
-    p_bm.add_argument("--only", choices=["push", "pull"], help="仅打包其中某一个模块")
+    p_bm.add_argument("--only", choices=["tun", "push", "pull"], help="仅打包其中某一个模块")
 
-    p_im = sub.add_parser("install-module", parents=[sub_common], help="免重启热装 WebDAV 同步模块到已连接手机")
-    p_im.add_argument("kind", choices=["push", "pull"], help="push=签发机推送模块 | pull=接收机拉取模块")
+    p_im = sub.add_parser("install-module", parents=[sub_common], help="免重启热装模块到已连接手机")
+    p_im.add_argument("kind", choices=["tun", "push", "pull"], help="tun=Root TUN 路由 | push=签发机推送 | pull=接收机拉取")
 
     sub.add_parser("reload-gms", parents=[sub_common], help="清理 TEE 持久密钥与 GMS DroidGuard 缓存并重启 GMS / Play 商店")
 
@@ -1656,7 +1683,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     try:
         if args.command == "build-modules":
-            kinds = [args.only] if args.only else ["push", "pull"]
+            kinds = [args.only] if args.only else ["tun", "push", "pull"]
             cmd_build_modules(out_dir=args.out_dir, kinds=kinds)
             return 0
 

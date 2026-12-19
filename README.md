@@ -27,29 +27,28 @@
 | --- | --- |
 | `.\run.bat doctor` | 体检 ADB / Root / 模块冲突 / `target.txt` / Root 代理路由 / Keybox 证书剩余天数 |
 | `.\run.bat setup` | 一键基础配置：部署 `root_tun_route` + 补齐 `target.txt` 核心项 + 刷新 PIF（可附 `--keybox <路径>`） |
-| `.\run.bat tun-route` | 一键部署、立即启动并验证 `root_tun_route.sh`（卸载加 `--remove`） |
+| `.\run.bat tun-route` | 免重启热装并验证 `root-tun-route` 模块（卸载加 `--remove`） |
 | `.\run.bat update-pif` | 一键开启 PIF 安全补丁同步并拉取最新 Canary `pif.prop` |
 | `.\run.bat issue-rkp --out .local\keybox.xml` | 在可签发旧机上签发私有 RKP Keybox 并安装（可同时备份至本机） |
 | `.\run.bat install-keybox <path>` | 校验并原子安装本地 `keybox.xml`，默认联动热刷新 GMS 缓存 |
 | `.\run.bat sync-usb` | **双机 USB 直连同步**：同时连接旧机与新机时一键复制 Keybox（加 `--provision` 先签发再同步） |
-| `.\run.bat build-modules` | 离线打包两个 WebDAV 同步模块 zip（`keybox-webdav-push.zip` + `keybox-webdav-pull.zip`） |
-| `.\run.bat install-module push\|pull` | 免重启热装 `keybox-webdav-push`（签发机）或 `keybox-webdav-pull`（接收机） |
+| `.\run.bat build-modules` | 离线打包全部三个可刷入模块 zip（`root-tun-route` + `keybox-webdav-push` + `keybox-webdav-pull`） |
+| `.\run.bat install-module tun\|push\|pull` | 免重启热装对应模块到已连接手机 |
 | `.\run.bat reload-gms` | 清理 `persistent_keys` 与 GMS DroidGuard 缓存（`dg.db*` + `app_dg_cache/*`）并重启 GMS / Play 商店 |
 
-> 多设备快捷指定示例：`.\run.bat -s <序列号> doctor`；双机直连示例：`.\run.bat sync-usb --from <旧机> --to <新机> --provision`。
+> 多设备快捷指定示例：`.\run.bat -s <序列号> doctor`；双机直连示例：`.\run.bat sync-usb --from <旧机> --to <新机> --provision`。仓库 **GitHub Releases** 已直接提供打包好的三个模块 zip，可直接下载在手机刷入，也可自行运行 `.\run.bat build-modules` 打包。
 
 ### 目录结构
 
 ```text
 .
 ├── run.bat / run.sh                 # 电脑端一键入口（双击进菜单 / 支持 CLI 子命令）
-├── modules/
+├── modules/                         # 三个 KSU / APatch / Magisk 通用模块（Releases 提供成品 zip）
+│   ├── root-tun-route/              # 零配置 Root 走 tun0 策略路由模块（Action 一键暂停/恢复）
 │   ├── keybox-webdav-push/          # 签发机模块：本地 keybox 变化才上传（0 冗余流量）+ WebUI
 │   └── keybox-webdav-pull/          # 接收机模块：默认 24h 轮询 + ETag 304 省流 + WebUI
 ├── scripts/
-│   ├── pi_tool.py                   # 电脑端主工具（Python 3 标准库，零外部依赖）
-│   └── device/
-│       └── root_tun_route.sh        # Root 流量走 tun0 策略路由守护
+│   └── pi_tool.py                   # 电脑端主工具（Python 3 标准库，零外部依赖）
 └── tests/test_pi_tool.py            # 核心检查与模块打包单元测试
 ```
 
@@ -93,19 +92,25 @@
 
 使用分应用白名单代理时，`uid 0`（root）不在 `tun0` 策略路由内，导致 `autopif.sh`、`duckd` 等 Root 模块直连失败。
 
-[scripts/device/root_tun_route.sh](./scripts/device/root_tun_route.sh) 监听 `tun0` 网卡状态，在代理开启时自动添加一条仅作用于 `uid 0` 的策略路由（关闭代理自动删除），**对所有基于 VPN（`tun0`）的代理软件通用**，且不影响非 Root 应用的分流与局域网流量：
+[modules/root-tun-route](./modules/root-tun-route) 是一个零配置 KSU / APatch / Magisk 模块，监听 `tun0` 状态并在代理开启时自动添加一条仅作用于 `uid 0` 的策略路由（**对所有基于 VPN `tun0` 的代理软件通用**），不影响非 Root 应用分流：
 
 ```sh
 /system/bin/ip rule add priority 13001 from all fwmark 0x0/0x30000 iif lo uidrange 0-0 lookup <tun0_table>
 ```
 
-**一键部署 / 卸载**：
-```powershell
-.\run.bat tun-route          # 推送至 /data/adb/service.d/ 并立即激活验证
-.\run.bat tun-route --remove # 停止守护、清理规则 13001 并删除脚本
-```
+**安装 / 管理（一次安装，永久生效）**：
+- **手机端**：从 GitHub Releases 下载 `root-tun-route.zip` 直接在管理器刷入（或运行 `.\run.bat build-modules` 自打包）；
+- **电脑端免重启热装 / 卸载**：
+  ```powershell
+  .\run.bat tun-route          # 免重启热装模块并验证（自动清理旧 service.d 脚本）
+  .\run.bat tun-route --remove # 停止守护、清理规则 13001 并卸载
+  ```
+- **临时开关**：在管理器点击模块 **「操作 (Action)」** 按钮可一键暂停/恢复规则 13001 并回显 `uid 0` 当前路由。
 
-> **提示**：仅开启本地 HTTP/SOCKS 端口（无 `tun0`）无法让不读取代理环境变量的 Root 二进制自动走代理，本脚本依赖 `tun0` 网卡；此外 KernelSU 执行 `service.d` 默认使用内置 `busybox`，脚本内已写死 `/system/bin/ip` 与 `/system/bin/getprop`。
+> **边界与行为说明**：
+> - **VPN 未开启**：无 `tun0` 时自动撤回规则，`uid 0` 自动回退默认直连，零副作用；
+> - **大陆网络访问**：代理开启常规大陆分流时，`uid 0` 进 `tun0` 仍会按规则直连国内；若代理处于纯全局模式，可在模块自带直连选项（如 `keybox-webdav-push/pull` 默认直连）或点 Action 临时暂停规则；
+> - **自定义端口**：L3 `tun0` 路由不针对本地 HTTP/SOCKS 端口生效；若需走自定义代理端口，请在对应支持代理参数的模块（如 `keybox-webdav-push/pull` WebUI）中填写。
 
 ---
 
@@ -192,11 +197,8 @@
      .\run.bat install-module push   # 连签发机执行
      .\run.bat install-module pull   # 连接收机执行
      ```
-   - **或离线打包 zip 刷入**（无需把手机连电脑）：
-     ```powershell
-     .\run.bat build-modules         # 生成 .local/keybox-webdav-push.zip 与 keybox-webdav-pull.zip
-     ```
-     在手机 KernelSU / APatch / Magisk 管理器中分别刷入对应 zip 即可。
+   - **或刷入模块 zip**（从 GitHub Releases 直接下载，或电脑执行 `.\run.bat build-modules` 自打包至 `.local/`）：
+     在手机 KernelSU / APatch / Magisk 管理器中分别刷入 `keybox-webdav-push.zip` / `keybox-webdav-pull.zip` 即可。
 2. **手机端 WebUI 填写 WebDAV 配置（无需解包 zip、无需音量键）**：
    - 在管理器模块列表点开该模块的 **WebUI**，分别填写 **WebDAV 地址**（如 `https://dav.jianguoyun.com/dav/`）、**远程文件夹**（如 `keybox`，文件名自动固定为 `keybox.xml`，最终路径 `https://.../dav/keybox/keybox.xml`）、用户名与应用密码，按需选择网络模式（默认**直连绕过 `tun0` 代理**，海外 WebDAV 可切为跟随 Root 路由或自定义代理），点 **「保存配置」** 并点一次 **「检查并推送 / 检查并拉取」** 即可。
 3. **日常维护**：
