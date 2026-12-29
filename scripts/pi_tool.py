@@ -36,6 +36,7 @@ MODULE_SPECS = {
         "zip": "root-tun-route.zip",
         "entry_script": "route.sh",
         "has_webui": False,
+        "conflicts": None,
         "label": "Root TUN 路由模块 (root-tun-route)",
     },
     "push": {
@@ -44,6 +45,7 @@ MODULE_SPECS = {
         "zip": "keybox-webdav-push.zip",
         "entry_script": "push.sh",
         "has_webui": True,
+        "conflicts": "keybox_webdav_pull",
         "label": "签发机推送模块 (keybox-webdav-push)",
     },
     "pull": {
@@ -52,6 +54,7 @@ MODULE_SPECS = {
         "zip": "keybox-webdav-pull.zip",
         "entry_script": "pull.sh",
         "has_webui": True,
+        "conflicts": "keybox_webdav_push",
         "label": "接收机拉取模块 (keybox-webdav-pull)",
     },
 }
@@ -811,6 +814,14 @@ def cmd_install_module(device: Device, kind: str) -> None:
         if push_res.returncode != 0:
             raise ToolError(f"推送模块包失败: {(push_res.stderr or push_res.stdout).strip()}")
 
+        conflict_id = spec.get("conflicts")
+        conflict_guard = ""
+        if conflict_id:
+            conflict_guard = (
+                f"if ([ -d /data/adb/modules/{conflict_id} ] && [ ! -f /data/adb/modules/{conflict_id}/remove ]) "
+                f"|| [ -d /data/adb/modules_update/{conflict_id} ]; then "
+                f"echo 'CONFLICT:{conflict_id}' >&2; rm -f {remote_tar}; exit 2; fi; "
+            )
         mkdir_part = f"mkdir -p {remote_dir}/webroot" if spec["has_webui"] else f"mkdir -p {remote_dir}"
         chmod644_part = (
             f"chmod 644 {remote_dir}/module.prop {remote_dir}/webroot/index.html"
@@ -819,6 +830,7 @@ def cmd_install_module(device: Device, kind: str) -> None:
         )
         extra_rm = f" {TUN_ROUTE_LEGACY}" if kind == "tun" else ""
         install_cmd = (
+            f"{conflict_guard}"
             f"{mkdir_part} && "
             f"/system/bin/tar -xf {remote_tar} -C {remote_dir} && "
             f"chmod 755 {remote_dir}/{spec['entry_script']} {remote_dir}/service.sh "
@@ -829,6 +841,12 @@ def cmd_install_module(device: Device, kind: str) -> None:
         )
         res = device.root_shell(install_cmd, timeout=20)
         if res.returncode != 0:
+            combined = f"{res.stderr}\n{res.stdout}"
+            if conflict_id and f"CONFLICT:{conflict_id}" in combined:
+                raise ToolError(
+                    f"检测到本机已安装冲突模块 {conflict_id}（同一台设备禁止同时安装 Push 与 Pull 模块）。\n"
+                    f"请先在 KernelSU / APatch / Magisk 管理器中卸载 {conflict_id} 后重试。"
+                )
             device.root_shell(f"rm -f {remote_tar}", timeout=10)
             raise ToolError(f"安装并启动模块失败: {(res.stderr or res.stdout).strip()}")
     finally:
@@ -1094,6 +1112,9 @@ def cmd_doctor(device: Device, check_net: bool = True) -> DeviceReport:
 
     if report.has_ta_enhanced:
         log_warn("检测到 TA_enhanced / Tricky Addon，已知存在开机卡死与覆盖 security_patch.txt 风险，建议移除。")
+
+    if "keybox_webdav_push" in report.modules and "keybox_webdav_pull" in report.modules:
+        log_warn("检测到同时启用了 keybox_webdav_push 与 keybox_webdav_pull，同一台设备不应同时安装两者，请卸载其一。")
 
     # PIF & Duck
     if report.has_pif:

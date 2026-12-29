@@ -1,20 +1,109 @@
 #!/system/bin/sh
-# Upload local keybox.xml to WebDAV only when its SHA-256 changes (0 network traffic when unchanged).
-# Usage: sh push.sh [--force]
+# Upload local keybox.xml as keybox-<device_id>.xml to WebDAV only when content or target changes.
+# Usage: sh push.sh [--force | --device-id]
 
 set -u
 
 MODDIR="${0%/*}"
-CONF="/data/adb/keybox_webdav_push.conf"
-STATE_FILE="/data/adb/.keybox_webdav_push.sha256"
-LOG_FILE="/data/local/tmp/keybox_webdav_push.log"
-LOCK_DIR="/dev/.keybox_webdav_push.lock"
-PROP_FILE="$MODDIR/module.prop"
+CONF="${KB_CONF:-/data/adb/keybox_webdav_push.conf}"
+STATE_FILE="${KB_STATE_FILE:-/data/adb/.keybox_webdav_push.sha256}"
+ID_FILE="${KB_ID_FILE:-/data/adb/.keybox_webdav_push.id}"
+LOG_FILE="${KB_LOG_FILE:-/data/local/tmp/keybox_webdav_push.log}"
+LOCK_DIR="${KB_LOCK_DIR:-/dev/.keybox_webdav_push.lock}"
+PROP_FILE="${KB_PROP_FILE:-$MODDIR/module.prop}"
+CONFLICT_DIR="${KB_CONFLICT_DIR:-/data/adb/modules/keybox_webdav_pull}"
+TMP_DIR="${KB_TMP_DIR:-/data/local/tmp}"
 
 FORCE=0
-[ "${1:-}" = "--force" ] && FORCE=1
+PRINT_ID=0
+case "${1:-}" in
+    --force) FORCE=1 ;;
+    --device-id) PRINT_ID=1 ;;
+esac
 
 now_short() { date '+%m-%d %H:%M' 2>/dev/null || echo "unknown"; }
+
+get_prop() {
+    if [ -x /system/bin/getprop ]; then
+        /system/bin/getprop "$1" 2>/dev/null || true
+    elif command -v getprop >/dev/null 2>&1; then
+        getprop "$1" 2>/dev/null || true
+    fi
+}
+
+sanitize_id() {
+    printf '%s' "$1" \
+        | tr 'A-Z' 'a-z' \
+        | sed 's/[^a-z0-9_-]/-/g; s/--*/-/g; s/^[-_]*//; s/[-_]*$//' \
+        | cut -c1-32
+}
+
+DEVICE_ID=""
+resolve_device_id() {
+    if [ -n "$DEVICE_ID" ]; then
+        clean=$(sanitize_id "$DEVICE_ID")
+        if [ -n "$clean" ]; then
+            DEVICE_ID="$clean"
+            return 0
+        fi
+    fi
+
+    dev_raw=$(get_prop ro.product.device)
+    [ -z "$dev_raw" ] && dev_raw=$(get_prop ro.product.model)
+    [ -z "$dev_raw" ] && dev_raw=$(get_prop ro.build.product)
+    dev_part=$(sanitize_id "$dev_raw" | cut -c1-20 | sed 's/[-_]*$//')
+    [ -z "$dev_part" ] && dev_part="device"
+
+    seed=$(get_prop ro.serialno)
+    case "$seed" in ''|unknown|UNKNOWN|0123456789ABCDEF) seed=$(get_prop ro.boot.serialno) ;; esac
+    case "$seed" in ''|unknown|UNKNOWN|0123456789ABCDEF) seed="" ;; esac
+
+    hash_part=""
+    if [ -n "$seed" ]; then
+        set -- $(printf '%s' "kb-v1:${seed}" | sha256sum)
+        hash_part=$(printf '%s' "$1" | cut -c1-6)
+    else
+        if [ -f "$ID_FILE" ]; then
+            hash_part=$(tr -dc 'a-f0-9' < "$ID_FILE" 2>/dev/null | cut -c1-6 || true)
+        fi
+        if [ "${#hash_part}" -lt 6 ]; then
+            if [ -r /dev/urandom ]; then
+                set -- $(dd if=/dev/urandom bs=32 count=1 2>/dev/null | sha256sum)
+                hash_part=$(printf '%s' "$1" | cut -c1-6)
+            fi
+            if [ "${#hash_part}" -lt 6 ]; then
+                set -- $(printf '%s' "kb-fallback-$(uname -a)-$(date +%s 2>/dev/null)-$$" | sha256sum)
+                hash_part=$(printf '%s' "$1" | cut -c1-6)
+            fi
+            mkdir -p "$(dirname "$ID_FILE")" 2>/dev/null || true
+            printf '%s\n' "$hash_part" > "$ID_FILE" 2>/dev/null || true
+            chmod 600 "$ID_FILE" 2>/dev/null || true
+        fi
+    fi
+
+    DEVICE_ID="${dev_part}-${hash_part}"
+}
+
+if [ "$PRINT_ID" -eq 1 ]; then
+    if [ -r "$CONF" ]; then
+        while IFS= read -r raw || [ -n "$raw" ]; do
+            raw=$(printf '%s' "$raw" | tr -d '\r')
+            case "$raw" in
+                DEVICE_ID=*)
+                    v=${raw#*=}
+                    case "$v" in
+                        \"*\") v=${v#\"}; v=${v%\"} ;;
+                        \'*\') v=${v#\'}; v=${v%\'} ;;
+                    esac
+                    DEVICE_ID="$v"
+                    ;;
+            esac
+        done < "$CONF"
+    fi
+    resolve_device_id
+    printf '%s\n' "$DEVICE_ID"
+    exit 0
+fi
 
 log_msg() {
     ts=$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "now")
@@ -63,9 +152,9 @@ acquire_lock() {
     return 1
 }
 
-RESP_TMP="/data/local/tmp/.kb_push_resp_$$"
-ERR_TMP="/data/local/tmp/.kb_push_err_$$"
-SRC_TMP="/data/local/tmp/.kb_push_src_$$"
+RESP_TMP="$TMP_DIR/.kb_push_resp_$$"
+ERR_TMP="$TMP_DIR/.kb_push_err_$$"
+SRC_TMP="$TMP_DIR/.kb_push_src_$$"
 cleanup() {
     rm -f "$RESP_TMP" "$ERR_TMP" "$SRC_TMP"
     rm -rf "$LOCK_DIR"
@@ -74,6 +163,12 @@ cleanup() {
 
 acquire_lock || exit 0
 trap cleanup EXIT
+
+if [ -d "$CONFLICT_DIR" ] && [ ! -f "$CONFLICT_DIR/disable" ] && [ ! -f "$CONFLICT_DIR/remove" ]; then
+    log_msg "Conflict: keybox_webdav_pull is also active on this device; refusing to push. Uninstall one."
+    update_desc "[ERR $(now_short)] Conflict: keybox_webdav_pull installed; uninstall one."
+    exit 1
+fi
 
 find_curl() {
     for c in /system/bin/curl /data/adb/ksu/bin/curl /data/adb/ap/bin/curl /data/adb/magisk/curl; do
@@ -97,20 +192,24 @@ WEBDAV_PASS=""
 KEYBOX_PATH=""
 NETWORK_MODE="direct"
 PROXY_URL=""
+REMOTE_FILENAME=""
 
 build_webdav_url() {
+    resolve_device_id
+    REMOTE_FILENAME="keybox-${DEVICE_ID}.xml"
     if [ -n "$WEBDAV_BASE_URL" ]; then
         base="${WEBDAV_BASE_URL%/}"
         dir=$(printf '%s' "$WEBDAV_DIR" | sed 's|^/*||; s|/*$||')
         if [ -n "$dir" ]; then
-            WEBDAV_URL="${base}/${dir}/keybox.xml"
+            WEBDAV_URL="${base}/${dir}/${REMOTE_FILENAME}"
         else
-            WEBDAV_URL="${base}/keybox.xml"
+            WEBDAV_URL="${base}/${REMOTE_FILENAME}"
         fi
     elif [ -n "$WEBDAV_URL" ]; then
         case "$WEBDAV_URL" in
-            *.xml) ;;
-            *) WEBDAV_URL="${WEBDAV_URL%/}/keybox.xml" ;;
+            */keybox.xml) WEBDAV_URL="${WEBDAV_URL%/keybox.xml}/${REMOTE_FILENAME}" ;;
+            *.xml) REMOTE_FILENAME="${WEBDAV_URL##*/}" ;;
+            *) WEBDAV_URL="${WEBDAV_URL%/}/${REMOTE_FILENAME}" ;;
         esac
     fi
 }
@@ -141,6 +240,7 @@ load_config() {
                     KEYBOX_PATH) KEYBOX_PATH="$v" ;;
                     NETWORK_MODE) NETWORK_MODE="$v" ;;
                     PROXY_URL) PROXY_URL="$v" ;;
+                    DEVICE_ID) DEVICE_ID="$v" ;;
                 esac
                 ;;
         esac
@@ -195,12 +295,13 @@ fi
 set -- $(sha256sum "$TARGET")
 CUR_HASH="$1"
 SHORT_HASH=$(printf '%s' "$CUR_HASH" | cut -c1-8)
-LAST_HASH=""
-[ -f "$STATE_FILE" ] && LAST_HASH=$(cat "$STATE_FILE" 2>/dev/null || true)
+CUR_STATE="${CUR_HASH} ${WEBDAV_URL}"
+LAST_STATE=""
+[ -f "$STATE_FILE" ] && LAST_STATE=$(head -n 1 "$STATE_FILE" 2>/dev/null | tr -d '\r' || true)
 
-if [ "$FORCE" -ne 1 ] && [ "$CUR_HASH" = "$LAST_HASH" ]; then
-    log_msg "Local keybox unchanged ($SHORT_HASH); skipped upload (0 bytes sent)."
-    update_desc "[OK $(now_short)] unchanged ($SHORT_HASH), 0 traffic."
+if [ "$FORCE" -ne 1 ] && [ "$CUR_STATE" = "$LAST_STATE" ]; then
+    log_msg "Local keybox unchanged ($REMOTE_FILENAME, $SHORT_HASH); skipped upload (0 bytes sent)."
+    update_desc "[OK $(now_short)] unchanged ($REMOTE_FILENAME, $SHORT_HASH), 0 traffic."
     exit 0
 fi
 
@@ -280,9 +381,9 @@ fi
 
 case "$HTTP_CODE" in
     200|201|204)
-        printf '%s\n' "$CUR_HASH" > "$STATE_FILE"
-        log_msg "Uploaded $TARGET ($SHORT_HASH) via $NETWORK_MODE -> HTTP $HTTP_CODE."
-        update_desc "[OK $(now_short)] uploaded ($SHORT_HASH)."
+        printf '%s\n' "$CUR_STATE" > "$STATE_FILE"
+        log_msg "Uploaded $TARGET -> $REMOTE_FILENAME ($SHORT_HASH) via $NETWORK_MODE -> HTTP $HTTP_CODE."
+        update_desc "[OK $(now_short)] uploaded $REMOTE_FILENAME ($SHORT_HASH)."
         exit 0
         ;;
     *)
@@ -290,7 +391,7 @@ case "$HTTP_CODE" in
         HINT=""
         case "$DETAIL" in
             *OperationNotAllowed*)
-                HINT=" (Hint: Jianguoyun forbids uploading directly to /dav/ root; use a subfolder like /dav/keybox/keybox.xml)"
+                HINT=" (Hint: Jianguoyun forbids uploading directly to /dav/ root; use a subfolder like /dav/keybox/)"
                 ;;
         esac
         log_msg "WebDAV PUT failed ($NETWORK_MODE): HTTP $HTTP_CODE ${DETAIL}${HINT}"

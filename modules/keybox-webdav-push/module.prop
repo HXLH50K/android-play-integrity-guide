@@ -1,6 +1,6 @@
 id=keybox_webdav_push
 name=Keybox WebDAV Push (签发机)
-version=v1.0.0
-versionCode=100
+version=v1.1.0
+versionCode=110
 author=android-play-integrity-guide
-description=Auto-upload local keybox.xml to WebDAV when changed. Open WebUI to configure.
+description=Auto-upload local keybox as keybox-<id>.xml to WebDAV when changed. Open WebUI to configure.

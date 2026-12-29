@@ -9,4 +9,4 @@ if [ -f "$PIDFILE" ]; then
     fi
     rm -f "$PIDFILE"
 fi
-rm -rf /dev/.keybox_webdav_push.lock /data/local/tmp/keybox_webdav_push.log /data/adb/.keybox_webdav_push.sha256
+rm -rf /dev/.keybox_webdav_push.lock /data/local/tmp/keybox_webdav_push.log /data/adb/.keybox_webdav_push.sha256 /data/adb/.keybox_webdav_push.id

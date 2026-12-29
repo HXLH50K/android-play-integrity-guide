@@ -16,7 +16,8 @@
   .muted { font-size:13px; color:var(--muted); word-break:break-word; }
   label { display:block; font-size:12px; color:var(--muted); margin:10px 0 4px; }
   input, select { width:100%; padding:9px 10px; border:1px solid var(--border); border-radius:8px; background:var(--bg); color:var(--fg); font-size:14px; }
-  .hint { font-size:11px; color:var(--muted); margin-top:4px; }
+  .hint { font-size:11px; color:var(--muted); margin-top:4px; word-break:break-all; }
+  code { font:12px/1.35 ui-monospace,monospace; background:var(--bg); border:1px solid var(--border); border-radius:5px; padding:1px 5px; color:var(--fg); }
   .check { display:flex; align-items:center; gap:8px; margin-top:10px; font-size:13px; }
   .check input { width:auto; }
   .btns { display:flex; flex-wrap:wrap; gap:8px; margin-top:14px; }
@@ -31,15 +32,16 @@
   <div class="card">
     <h1>Keybox WebDAV Pull（接收机）</h1>
     <div id="status" class="muted">正在读取状态...</div>
+    <div id="srcInfo" class="muted" style="margin-top:6px">当前来源: (尚未拉取)</div>
   </div>
 
   <div class="card">
     <label for="baseUrl">WebDAV 服务器地址（HTTPS）</label>
     <input id="baseUrl" type="url" placeholder="https://dav.jianguoyun.com/dav/" autocomplete="off">
 
-    <label for="dir">远程文件夹路径（文件名固定为 keybox.xml）</label>
+    <label for="dir">远程文件夹路径（自动扫描 keybox-*.xml 与 keybox.xml，按时间拉取最新）</label>
     <input id="dir" type="text" placeholder="keybox" value="keybox" autocomplete="off">
-    <div id="urlPreview" class="hint">实际目标: -</div>
+    <div id="urlPreview" class="hint">扫描目录: -</div>
 
     <label for="user">WebDAV 用户名</label>
     <input id="user" type="text" autocomplete="off">
@@ -59,7 +61,7 @@
       <input id="proxy" type="text" placeholder="http://127.0.0.1:10809 或 socks5h://127.0.0.1:10808" autocomplete="off">
     </div>
 
-    <label for="hours">云端轮询间隔（小时，默认 24h；未变化走 ETag 304 零正文下载）</label>
+    <label for="hours">云端轮询间隔（小时，默认 24h；未变化仅目录检查，零正文下载）</label>
     <input id="hours" type="number" min="1" value="24">
 
     <label for="path">本地 Keybox 路径（留空自动识别 TEESimulator-RS / OhMyKeymint）</label>
@@ -88,6 +90,7 @@
 <script>
 const MODDIR = '/data/adb/modules/keybox_webdav_pull';
 const CONF = '/data/adb/keybox_webdav_pull.conf';
+const STATE = '/data/adb/.keybox_webdav_pull.state';
 const LOG = '/data/local/tmp/keybox_webdav_pull.log';
 const $ = (id) => document.getElementById(id);
 
@@ -111,29 +114,48 @@ function fromB64(b64) {
   for (let i = 0; i < bin.length; i++) b[i] = bin.charCodeAt(i);
   return new TextDecoder('utf-8').decode(b);
 }
-function parseKv(text) {
+function parseKv(text, stripQuotes = true) {
   const kv = {};
   for (const raw of text.split(/\r?\n/)) {
     const l = raw.trim();
     if (!l || l.startsWith('#') || !l.includes('=')) continue;
     const i = l.indexOf('=');
     let v = l.slice(i + 1).trim();
-    if (v.length >= 2 && ((v[0] === '"' && v.endsWith('"')) || (v[0] === "'" && v.endsWith("'")))) v = v.slice(1, -1);
+    if (stripQuotes && v.length >= 2 && ((v[0] === '"' && v.endsWith('"')) || (v[0] === "'" && v.endsWith("'")))) v = v.slice(1, -1);
     kv[l.slice(0, i).trim()] = v;
   }
   return kv;
 }
 function setBusy(b) { for (const id of ['btnSave','btnRun','btnForce','btnLog']) $(id).disabled = b; }
 function toggleProxy() { $('proxyWrap').style.display = $('netMode').value === 'proxy' ? '' : 'none'; }
+function renderSourceInfo(st) {
+  const el = $('srcInfo');
+  el.textContent = '';
+  if (!st || !st.SOURCE_FILE) { el.textContent = '当前来源: (尚未拉取)'; return; }
+  el.append('当前来源: ');
+  const cf = document.createElement('code');
+  cf.textContent = st.SOURCE_FILE;
+  el.append(cf);
+  if (st.SOURCE_ID && st.SOURCE_ID !== 'legacy') {
+    el.append(' · 签发机 ID: ');
+    const ci = document.createElement('code');
+    ci.textContent = st.SOURCE_ID;
+    el.append(ci);
+  }
+  const meta = [];
+  if (st.SOURCE_MTIME) meta.push(st.SOURCE_MTIME);
+  if (st.REMOTE_COUNT && Number(st.REMOTE_COUNT) > 1) meta.push(`目录内共 ${st.REMOTE_COUNT} 份`);
+  if (meta.length) el.append('（' + meta.join(' · ') + '）');
+}
 function updatePreview() {
   const base = $('baseUrl').value.trim().replace(/\/+$/, '');
   const dir = $('dir').value.trim().replace(/^\/+|\/+$/g, '');
   $('urlPreview').textContent = base
-    ? ('实际目标: ' + base + (dir ? '/' + dir : '') + '/keybox.xml')
-    : '实际目标: (请填写 WebDAV 地址)';
+    ? ('扫描目录: ' + base + (dir ? '/' + dir : '') + '/（按修改时间拉取最新 keybox-*.xml）')
+    : '扫描目录: (请填写 WebDAV 地址)';
 }
 function splitLegacyUrl(u) {
-  const clean = u.replace(/\/+$/, '').replace(/\/keybox\.xml$/i, '');
+  const clean = u.replace(/\/+$/, '').replace(/\/keybox(?:-[^/]+)?\.xml$/i, '');
   const m = clean.match(/^(https?:\/\/[^/]+\/dav)(?:\/(.*))?$/i);
   if (m) return { base: m[1] + '/', dir: m[2] || 'keybox' };
   const idx = clean.lastIndexOf('/');
@@ -147,6 +169,8 @@ async function refresh() {
   try {
     const st = await exec(`sed -n 's/^description=//p' ${MODDIR}/module.prop 2>/dev/null | head -n 1`);
     $('status').textContent = st.stdout.trim() || '就绪';
+    const sf = await exec(`[ -f ${STATE} ] && base64 ${STATE} || true`);
+    renderSourceInfo(sf.stdout.trim() ? parseKv(fromB64(sf.stdout), false) : null);
     const lg = await exec(`[ -f ${LOG} ] && tail -n 30 ${LOG} || echo '(暂无日志)'`);
     $('log').textContent = lg.stdout.trim() || '(暂无日志)';
   } catch (e) { $('status').textContent = e.message; }
