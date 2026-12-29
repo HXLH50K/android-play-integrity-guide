@@ -1,8 +1,10 @@
 # Never commit private keyboxes or credentials
 keybox.xml
+keybox-*.xml
 *.keybox.xml
 *_keybox.xml
 keybox_sync.conf
+keybox_webdav_*.conf
 scripts/keybox_sync.conf
 
 # Local exports / temporary files
