@@ -1,212 +1,207 @@
-# Android Play Integrity 实战与多设备 Keybox 维护指南
+# Android Play Integrity & Multi-Device Keybox Guide
 
-> 适用环境：Android 13–17（已测 Android 17 / KernelSU / Zygisk Next），侧重纯开源、低冲突、长期可维护方案。所有维护操作均已封装为**电脑端一键 ADB 工具**，无需在手机端手敲命令。
+**English** | [简体中文](./README.zh-CN.md)
+
+> Target environment: Android 13–17 (tested on Android 17 / KernelSU / Zygisk Next). Focused on pure open-source, low-conflict, long-term maintainable setups. All maintenance tasks are wrapped in a **zero-dependency PC ADB tool**—no manual shell typing on the phone.
 
 ---
 
-## 1. 电脑端一键工具（快速上手）
+## 1. One-Click PC Tool (Quick Start)
 
-### 运行前提
-- **电脑端**：Python 3.8+（仅使用标准库，零第三方依赖）、`adb`（Android Platform-Tools，在 `PATH` 或标准 SDK 目录内即可自动识别）。
-- **手机端**：开启 USB 调试，并在 KernelSU / APatch / Magisk 管理器中为 **Shell (`com.android.shell`, uid 2000)** 授予 Root 权限。
+### Prerequisites
+- **PC**: Python 3.8+ (standard library only, zero external dependencies) and `adb` (Android Platform-Tools, auto-detected via `PATH` or standard SDK paths).
+- **Phone**: USB Debugging enabled, and Root granted to **Shell (`com.android.shell`, uid 2000)** in KernelSU / APatch / Magisk Manager.
 
-### 内置预检
-每次执行会自动检查以下条件并给出明确提示：
-- 是否存在 `adb`（`PATH` 未配置时自动回退检测常见 Android SDK 路径）；
-- 设备连接状态（未连接、`unauthorized` 未点击授权、`offline` 等）；
-- **多 ADB 设备**：检测到多台已连接手机时，交互模式弹出编号列表选择，命令行/非交互模式提示通过 `-s <serial>` 指定；
-- **ADB Shell Root**：自动适配 `adb root`、`su -c`、`su 0`，未授权时直接提示去 Root 管理器授权；
-- 推送脚本自动转为 Unix `LF` 换行，写入 `keybox.xml` 前强制校验 XML 与 PEM 证书/私钥完整并通过同目录临时文件原子替换（自动识别 `TEESimulator-RS` 与 `OhMyKeymint` 路径并保留 SELinux 上下文）。
+### Built-in Preflight Checks
+Every command automatically checks and reports actionable hints for:
+- `adb` availability (falls back to common Android SDK directories when not in `PATH`);
+- Device connection state (missing, `unauthorized`, `offline`, etc.);
+- **Multiple ADB devices**: interactive numbered picker in interactive mode, or `-s <serial>` prompt in CLI/non-interactive mode;
+- **ADB Shell Root**: auto-detects `adb root`, `su -c`, and `su 0`;
+- Automatic Unix `LF` normalization for pushed scripts, plus mandatory XML/PEM validation and same-directory atomic replacement for `keybox.xml` (auto-detecting `TEESimulator-RS` vs `OhMyKeymint` paths while preserving SELinux contexts).
 
-### 一键执行方式
+### Usage
 
-- **Windows 双击 / 交互菜单**：直接双击根目录 [run.bat](./run.bat)（或在终端执行 `.\run.bat`），macOS / Linux 执行 `./run.sh`。
-- **常用子命令**（Windows 用 `.\run.bat`，macOS / Linux 用 `./run.sh`）：
+- **Interactive menu**: double-click [run.bat](./run.bat) on Windows (or run `.\run.bat`), or `./run.sh` on macOS / Linux.
+- **CLI subcommands** (Windows: `.\run.bat`, macOS / Linux: `./run.sh`):
 
-| 命令 | 说明 |
+| Command | Description |
 | --- | --- |
-| `.\run.bat doctor` | 体检 ADB / Root / 模块冲突 / `target.txt` / Root 代理路由 / Keybox 证书剩余天数 |
-| `.\run.bat setup` | 一键基础配置：部署 `root_tun_route` + 补齐 `target.txt` 核心项 + 刷新 PIF（可附 `--keybox <路径>`） |
-| `.\run.bat tun-route` | 免重启热装并验证 `root-tun-route` 模块（卸载加 `--remove`） |
-| `.\run.bat update-pif` | 一键开启 PIF 安全补丁同步并拉取最新 Canary `pif.prop` |
-| `.\run.bat issue-rkp --out .local\keybox.xml` | 在可签发旧机上签发私有 RKP Keybox 并安装（可同时备份至本机） |
-| `.\run.bat install-keybox <path>` | 校验并原子安装本地 `keybox.xml`，默认联动热刷新 GMS 缓存 |
-| `.\run.bat sync-usb` | **双机 USB 直连同步**：同时连接旧机与新机时一键复制 Keybox（加 `--provision` 先签发再同步） |
-| `.\run.bat build-modules` | 离线打包全部三个可刷入模块 zip（`root-tun-route` + `keybox-webdav-push` + `keybox-webdav-pull`） |
-| `.\run.bat install-module tun\|push\|pull` | 免重启热装对应模块到已连接手机 |
-| `.\run.bat reload-gms` | 清理 `persistent_keys` 与 GMS DroidGuard 缓存（`dg.db*` + `app_dg_cache/*`）并重启 GMS / Play 商店 |
+| `.\run.bat doctor` | Inspect ADB / Root / module conflicts / `target.txt` / Root TUN route / Keybox cert expiry |
+| `.\run.bat setup` | Base setup: deploy `root-tun-route` + merge core `target.txt` entries + refresh PIF (optional `--keybox <path>`) |
+| `.\run.bat tun-route` | Zero-reboot hot-install & verify `root-tun-route` (`--remove` to uninstall) |
+| `.\run.bat update-pif` | Enable PIF security patch sync and fetch latest Canary `pif.prop` |
+| `.\run.bat issue-rkp --out .local\keybox.xml` | Provision a private RKP Keybox on an eligible issuer device and install (with optional local backup) |
+| `.\run.bat install-keybox <path>` | Validate and atomically install a local `keybox.xml` with GMS cache hot-reload |
+| `.\run.bat sync-usb` | **Direct 2-device USB sync**: copy Keybox between two connected phones (add `--provision` to issue first) |
+| `.\run.bat build-modules` | Build all three flashable module zips offline (`root-tun-route`, `keybox-webdav-push`, `keybox-webdav-pull`) |
+| `.\run.bat install-module tun\|push\|pull` | Zero-reboot hot-install the selected module onto the connected device |
+| `.\run.bat reload-gms` | Clear `persistent_keys` & GMS DroidGuard cache (`dg.db*` + `app_dg_cache/*`) and restart GMS / Play Store |
 
-> 多设备快捷指定示例：`.\run.bat -s <序列号> doctor`；双机直连示例：`.\run.bat sync-usb --from <旧机> --to <新机> --provision`。仓库 **GitHub Releases** 已直接提供打包好的三个模块 zip，可直接下载在手机刷入，也可自行运行 `.\run.bat build-modules` 打包。
+> Multi-device example: `.\run.bat -s <serial> doctor`; two-device USB sync: `.\run.bat sync-usb --from <issuer> --to <receiver> --provision`. Prebuilt module zips are available in **GitHub Releases**, or build locally via `.\run.bat build-modules`.
 
-### 目录结构
+### Repository Layout
 
 ```text
 .
-├── run.bat / run.sh                 # 电脑端一键入口（双击进菜单 / 支持 CLI 子命令）
-├── modules/                         # 三个 KSU / APatch / Magisk 通用模块（Releases 提供成品 zip）
-│   ├── root-tun-route/              # 零配置 Root 走 tun0 策略路由模块（Action 一键暂停/恢复）
-│   ├── keybox-webdav-push/          # 签发机模块：本地 keybox 变化才上传（0 冗余流量）+ WebUI
-│   └── keybox-webdav-pull/          # 接收机模块：默认 24h 轮询 + ETag 304 省流 + WebUI
+├── run.bat / run.sh                 # PC entrypoints (interactive menu / CLI subcommands)
+├── modules/                         # Three universal KSU / APatch / Magisk modules (prebuilt zips in Releases)
+│   ├── root-tun-route/              # Zero-config uid 0 -> tun0 policy routing module (Action toggle)
+│   ├── keybox-webdav-push/          # Issuer module: uploads keybox-<id>.xml only on local change (0 idle traffic) + WebUI
+│   └── keybox-webdav-pull/          # Receiver module: 24h PROPFIND pulls newest keybox by mtime + WebUI
 ├── scripts/
-│   └── pi_tool.py                   # 电脑端主工具（Python 3 标准库，零外部依赖）
-└── tests/test_pi_tool.py            # 核心检查与模块打包单元测试
+│   └── pi_tool.py                   # PC manager (Python 3 stdlib only)
+└── tests/test_pi_tool.py            # Unit & mock-WebDAV shell integration tests
 ```
 
 ---
 
-## 2. 推荐模块栈与从 0 开始搭建
+## 2. Recommended Module Stack & Setup from Scratch
 
-### 核心组合（职责单一、不互相覆盖）
+### Core Stack (Single-Responsibility, Non-Overlapping)
 
-| 角色 | 推荐模块 | 说明 |
+| Role | Module | Notes |
 | --- | --- | --- |
-| Root | KernelSU / ReSukiSU / APatch | 二选一，勿混装 |
-| Zygisk | [Zygisk Next](https://github.com/Dr-TSNG/ZygiskNext) 或 ReZygisk | 供 PIF / HMA 注入 |
-| TEE 模拟后端（二选一） | [TEESimulator-RS](https://github.com/Enginex0/TEESimulator-RS) 或 [OhMyKeymint](https://github.com/qwq233/OhMyKeymint) | 只装一个；**不要**再装原版 TrickyStore 或混装 |
-| 指纹与 Prop 伪装 | [Play Integrity Fix [INJECT]](https://github.com/KOWX712/PlayIntegrityFix/tree/inject_s) | `inject-s` 分支（`pif.prop`），负责 GMS/Play 商店伪装与安全补丁同步 |
-| RKP 签发与辅助 | [Duck ToolBox Lite](https://github.com/eltavine/Duck-ToolBox) | MIT 开源、无多余 Zygisk 注入；提供本机 Device RKP 签发（仅签发机必需） |
+| Root | KernelSU / ReSukiSU / APatch | Pick one; never mix |
+| Zygisk | [Zygisk Next](https://github.com/Dr-TSNG/ZygiskNext) or ReZygisk | Injection for PIF / HMA |
+| TEE Backend (pick one) | [TEESimulator-RS](https://github.com/Enginex0/TEESimulator-RS) or [OhMyKeymint](https://github.com/qwq233/OhMyKeymint) | Install only one; **do not** mix with legacy TrickyStore |
+| Fingerprint / Prop Spoof | [Play Integrity Fix [INJECT]](https://github.com/KOWX712/PlayIntegrityFix/tree/inject_s) | `inject-s` branch (`pif.prop`) for GMS/Play spoofing & security patch sync |
+| RKP Provisioning | [Duck ToolBox Lite](https://github.com/eltavine/Duck-ToolBox) | MIT open-source, no extra Zygisk injection; Device RKP provisioning (issuer device only) |
 
-> **避坑：不建议同时使用 `TA_enhanced`（Tricky Addon Enhanced）**
-> 1. 其 `prop.sh` 使用 `resetprop-rs -w sys.boot_completed 0` 会开机永久卡死（语义与 Magisk `resetprop` 相反）；
-> 2. 开启 `security_patch.auto_update` 会与 PIF 的 `pif_auto_security_patch` 互相覆盖 `security_patch.txt`；
-> 3. 内置公开 Keybox 源常过期或为空，但界面仍会显示旧源名称误导排查。
+> **Pitfall: Avoid `TA_enhanced` (Tricky Addon Enhanced)**
+> 1. Its `prop.sh` calls `resetprop-rs -w sys.boot_completed 0`, which hangs boot indefinitely (inverted semantics vs Magisk `resetprop`);
+> 2. `security_patch.auto_update` conflicts with PIF's `pif_auto_security_patch` over `security_patch.txt`;
+> 3. Built-in public keybox feeds frequently expire/empty while the UI still displays stale source names.
 
-### 从 0 配置步骤
+### Step-by-Step Setup
 
-1. **刷入基础模块并重启**：安装 `Zygisk Next` → `TEESimulator-RS`（或 `OhMyKeymint`）→ `Play Integrity Fix [INJECT]` →（旧签发机加装）`Duck ToolBox Lite`，重启并在 Root 管理器中为 **Shell** 授权。
-2. **PIF WebUI 开关核对**：开启 `spoofBuild=true`、`spoofProps=true`、`spoofVendingBuild=true`；**关闭** `spoofProvider=false`（使用 TEE 后端时必关）、`spoofVendingSdk=false`；官方 `releasekey` ROM 关闭 `spoofSignature=false`。
-3. **电脑一键基础配置**（开启代理后连接数据线）：
+1. **Flash base modules & reboot**: `Zygisk Next` → `TEESimulator-RS` (or `OhMyKeymint`) → `Play Integrity Fix [INJECT]` → (issuer phone only) `Duck ToolBox Lite`. Reboot and grant Root to **Shell**.
+2. **Verify PIF WebUI toggles**: enable `spoofBuild=true`, `spoofProps=true`, `spoofVendingBuild=true`; **disable** `spoofProvider=false` (mandatory with a TEE backend) and `spoofVendingSdk=false`; disable `spoofSignature=false` on official `releasekey` ROMs.
+3. **Run base setup from PC** (connect USB with proxy active if needed):
    ```powershell
    .\run.bat setup
    ```
-   将自动完成：部署并激活 `root_tun_route.sh` → 无损补齐 `/data/adb/tricky_store/target.txt` 核心项（`com.google.android.gms!`、`com.google.android.gsf!`、`com.android.vending!`、`gr.nikolasspyr.integritycheck`）→ 开启 PIF 安全补丁同步并拉取最新 Canary `pif.prop`。
-4. **写入有效 `keybox.xml` 并热刷新**（获取方式见第 4 节）：
+   Deploys `root-tun-route`, non-destructively merges core `/data/adb/tricky_store/target.txt` entries (`com.google.android.gms!`, `com.google.android.gsf!`, `com.android.vending!`, `gr.nikolasspyr.integritycheck`), enables PIF patch sync, and pulls the latest Canary `pif.prop`.
+4. **Install a valid `keybox.xml`** (see Section 4):
    ```powershell
-   .\run.bat install-keybox <本地keybox.xml路径>
+   .\run.bat install-keybox <path-to-keybox.xml>
    ```
-5. **体检与验证**：执行 `.\run.bat doctor` 确认无告警后，在手机端用 Play Integrity API Checker 验证 `BASIC / DEVICE / STRONG`。
+5. **Verify**: run `.\run.bat doctor` to confirm zero warnings, then verify `BASIC / DEVICE / STRONG` in Play Integrity API Checker.
 
 ---
 
-## 3. 解决 Root 模块联网问题（不破坏分应用代理）
+## 3. Root Module Networking (Without Breaking Per-App VPN Proxy)
 
-使用分应用白名单代理时，`uid 0`（root）不在 `tun0` 策略路由内，导致 `autopif.sh`、`duckd` 等 Root 模块直连失败。
+Under per-app allowlist VPN proxies, `uid 0` (root) bypasses `tun0` policy routing, causing root scripts (`autopif.sh`, `duckd`, etc.) to fail connecting directly.
 
-[modules/root-tun-route](./modules/root-tun-route) 是一个零配置 KSU / APatch / Magisk 模块，监听 `tun0` 状态并在代理开启时自动添加一条仅作用于 `uid 0` 的策略路由（**对所有基于 VPN `tun0` 的代理软件通用**），不影响非 Root 应用分流：
+[modules/root-tun-route](./modules/root-tun-route) is a zero-config KSU / APatch / Magisk module that watches `tun0` and adds a `uid 0`-only policy rule whenever any VPN proxy is active (works with **any `tun0`-based VPN client**) without affecting non-root app routing:
 
 ```sh
 /system/bin/ip rule add priority 13001 from all fwmark 0x0/0x30000 iif lo uidrange 0-0 lookup <tun0_table>
 ```
 
-**安装 / 管理（一次安装，永久生效）**：
-- **手机端**：从 GitHub Releases 下载 `root-tun-route.zip` 直接在管理器刷入（或运行 `.\run.bat build-modules` 自打包）；
-- **电脑端免重启热装 / 卸载**：
+**Install & Control**:
+- **Phone**: flash `root-tun-route.zip` from GitHub Releases (or build with `.\run.bat build-modules`);
+- **PC zero-reboot hot-install / remove**:
   ```powershell
-  .\run.bat tun-route          # 免重启热装模块并验证（自动清理旧 service.d 脚本）
-  .\run.bat tun-route --remove # 停止守护、清理规则 13001 并卸载
+  .\run.bat tun-route          # Hot-install & verify (cleans legacy service.d copy)
+  .\run.bat tun-route --remove # Stop daemon, delete rule 13001 & uninstall
   ```
-- **临时开关**：在管理器点击模块 **「操作 (Action)」** 按钮可一键暂停/恢复规则 13001 并回显 `uid 0` 当前路由。
+- **Quick toggle**: tap the module's **Action** button in your Root manager to pause/resume rule 13001 and inspect current `uid 0` routing.
 
-> **边界与行为说明**：
-> - **VPN 未开启**：无 `tun0` 时自动撤回规则，`uid 0` 自动回退默认直连，零副作用；
-> - **大陆网络访问**：代理开启常规大陆分流时，`uid 0` 进 `tun0` 仍会按规则直连国内；若代理处于纯全局模式，可在模块自带直连选项（如 `keybox-webdav-push/pull` 默认直连）或点 Action 临时暂停规则；
-> - **自定义端口**：L3 `tun0` 路由不针对本地 HTTP/SOCKS 端口生效；若需走自定义代理端口，请在对应支持代理参数的模块（如 `keybox-webdav-push/pull` WebUI）中填写。
+> **Behavior notes**:
+> - **VPN off**: rule is automatically withdrawn when `tun0` is down; `uid 0` falls back to default direct routing.
+> - **Direct bypass / custom proxy ports**: modules like `keybox-webdav-push/pull` default to direct connections (bypassing `tun0` via `uid 2000`) and also support custom HTTP/SOCKS5 proxy URLs in their WebUI.
 
 ---
 
-## 4. 分场景方案：只有新机（如小米 17）vs 有可用旧机（如小米 14）
+## 4. Scenarios: New Phone Only (e.g. Xiaomi 17) vs Eligible Older Phone (e.g. Xiaomi 14)
 
-先区分两个常被混淆的概念：
-- **使用（消费）`keybox.xml`：不挑芯片**。RKP 证书链仅绑定公钥哈希（不含序列号/IMEI/机型），且 `TEESimulator-RS` / `OhMyKeymint` 在用户态拦截 Keystore2，因此**高通、联发科（天玑）、Tensor、Exynos 等任意已 Root 机型均可直接导入使用**同一份 `keybox.xml`。
-- **本机自签私有 RKP Keybox：严格受芯片代际与 KeyMint TA 固件补丁限制**。
+Keep two concepts distinct:
+- **Consuming `keybox.xml` is SoC-agnostic**: RKP cert chains bind only to the public-key hash (no serial/IMEI/model), and `TEESimulator-RS` / `OhMyKeymint` intercept Keystore2 in userspace—**any rooted Qualcomm, MediaTek Dimensity, Tensor, or Exynos phone** can import and use the same `keybox.xml`.
+- **Self-provisioning a private RKP Keybox** is strictly gated by SoC generation and KeyMint TA firmware patches.
 
-### 代表性 SoC 代际分界速查
+### SoC Compatibility Overview
 
-| 平台 / 代表性 SoC | 能否**使用** Keybox | 能否**本机自签** RKP | 分界线与说明 |
+| Platform / Representative SoC | Can **Use** Keybox | Can **Self-Issue** RKP | Notes |
 | --- | --- | --- | --- |
-| **高通 骁龙 8 Gen 1 / 8+ Gen 1 / 8 Gen 2**<br>（SM8450 / SM8475 / SM8550） | 可以 | **大多可用**（视固件补丁） | 可走 `CSR_V2` 或 PureSoft `HBK=0` 传统 `V1 AIDL` / `v1-native` 路径（更早如 SM8250 等无 RKP/CSR_V2 多不支持） |
-| **高通 骁龙 8 Gen 3 / 7+ Gen 3**<br>（SM8650 / SM7675，如小米 14） | 可以 | **关键分界代：看 TA 固件** | **可用/不可用分界线**：未合入高通新版 TA 补丁的固件（如实测小米 14）可走 `CSR_V2` 稳定签发；已打补丁的新版 ROM（如部分一加 SM8650/SM7675）会报 TA `-18` 被拒 |
-| **高通 骁龙 8 Elite / 8 Elite Gen 5**<br>（SM8750 / SM8850，如小米 17 系列） | 可以 | **不可用** | 新平台固件已封堵软件公钥 `CSR_V2`（典型报错 `-18` 或 `invalid payload length`），且 KeyMint v3+ 已移除旧 V1 路径 |
-| **联发科 天玑系列**<br>（天玑 8300 / 9200 / 9300 / 9400 / 9500 等） | 可以 | **常规工具不可用 / 实验性** | 无高通 `/dev/smcinvoke` 接口；`Duck ToolBox` 仅含针对极少数零 `HBK` 固件的实验性 `V1 AIDL` 适配（实机通用性未验证），个别机型虽存在早期引导链 TEE 漏洞但门槛极高，建议当作**消费机**使用 |
-| **Google Tensor / 三星 Exynos / 其它非高通** | 可以 | **不可用** | 无高通 KeyMint TA 接口，无法用 `Duck ToolBox` 本机签发，作为**消费机**直接导入现成 `keybox.xml` 即可 |
+| **Qualcomm Snapdragon 8 Gen 1 / 8+ Gen 1 / 8 Gen 2**<br>(SM8450 / SM8475 / SM8550) | Yes | **Mostly Yes** (firmware-dependent) | Supports `CSR_V2` or PureSoft `HBK=0` legacy `V1 AIDL` / `v1-native` (older SM8250 generally lacks RKP/CSR_V2) |
+| **Qualcomm Snapdragon 8 Gen 3 / 7+ Gen 3**<br>(SM8650 / SM7675, e.g. Xiaomi 14) | Yes | **Boundary gen: depends on TA patch** | Unpatched TA firmware (e.g. tested Xiaomi 14) reliably issues via `CSR_V2`; patched newer ROMs (e.g. some OnePlus SM8650/SM7675 builds) return TA `-18` |
+| **Qualcomm Snapdragon 8 Elite / 8 Elite Gen 5**<br>(SM8750 / SM8850, e.g. Xiaomi 17 series) | Yes | **No** | Firmware blocks software-key `CSR_V2` (`-18` / `invalid payload length`) and KeyMint v3+ removed legacy V1 paths |
+| **MediaTek Dimensity**<br>(8300 / 9200 / 9300 / 9400 / 9500, etc.) | Yes | **No (experimental only)** | No Qualcomm `/dev/smcinvoke`; treat as **consumer device** |
+| **Google Tensor / Samsung Exynos / Other non-Qualcomm** | Yes | **No** | No Qualcomm KeyMint TA interface; import an existing `keybox.xml` as a **consumer device** |
 
-> **实测为准**：同代高通机型因厂商 TA 固件补丁版本不同结果会有差异，装好 Duck ToolBox Lite 后直接执行 `.\run.bat issue-rkp` 即可确认本机是否可签发。
+> **Test to confirm**: TA patch levels vary by OEM/ROM within the same SoC generation; install Duck ToolBox Lite and run `.\run.bat issue-rkp` to verify on your device.
 
-### 场景 A：手头有可自签 RKP 的旧设备（如未打补丁的 SM8650 / SM8550）—— 最优解
+### Scenario A: You Have an Eligible Older Phone (Best Solution)
 
-将旧设备作为**个人私有 RKP 签发机**（有效期约 14 天，不与全网共享，几乎无吊销风险）：
-- **双机同时插电脑（最快捷）**：
+Use the older phone as a **private RKP issuer** (~14-day validity, never shared publicly, near-zero revocation risk):
+- **Both phones connected over USB**:
   ```powershell
   .\run.bat sync-usb --provision
   ```
-  电脑会先检查两台设备连接与 Root，引导选择源机（旧机）与目标机（新机），在源机签发新 RKP、校验 XML 后原子同步至目标机并自动热刷新 GMS。
-- **单机轮流连接**：
-  1. 连接旧机执行 `.\run.bat issue-rkp --out .local\keybox.xml`（本地 `.local/` 已被 `.gitignore` 忽略）；
-  2. 换连新机执行 `.\run.bat install-keybox .local\keybox.xml`。
+- **One phone at a time**:
+  1. Connect issuer: `.\run.bat issue-rkp --out .local\keybox.xml` (`.local/` is gitignored);
+  2. Connect receiver: `.\run.bat install-keybox .local\keybox.xml`.
 
-> 经验提醒：Google RKP 后端对单台设备 30 天内签发次数有限额，正常每 11–13 天签发一次即可，不要频繁重复测试签发。
+> Tip: Google RKP enforces a 30-day per-device quota—provision once every 11–13 days and avoid repeated test provisioning.
 
-### 场景 B：只有无法自签的机型（如骁龙 8 Elite / 8 Elite Gen 5、天玑、Tensor 等）
+### Scenario B: Consumer-Only Devices (Snapdragon 8 Elite, Dimensity, Tensor, etc.)
 
-1. **公开未吊销 RKP 池（最省事，适合日常追求三绿）**
-   - 推荐将底层后端换为 [OhMyKeymint](https://github.com/qwq233/OhMyKeymint) + [omk-keybox-updater](https://github.com/D3SOX/microg-play-store-workarounds/tree/master/modules/omk-keybox-updater)：自动拉取公开源、校验 Google 根证书/有效期/CRL 并提供到期前提醒。
-   - 若继续使用 `TEESimulator-RS`，获取到未吊销的 `keybox.xml` 后直接用 `.\run.bat install-keybox <文件>` 原子热替换即可。
-   - 缺点：公开 RKP 有效期短（~12 天）且随时可能被 Google 吊销。
-2. **找朋友/备用旧机提供个人小范围私有 RKP**
-   - 任意一台支持 `Duck ToolBox` Device RKP 的闲置旧机即可作为长期私有签发源。
-3. **只保 `MEETS_BASIC_INTEGRITY`（零维护）**
-   - 若不依赖 Google Wallet 或强制要求 Device/Strong 的银行 App，只需将 `com.google.android.gms` / `com.android.vending` / `com.google.android.gsf` 从 `target.txt` 移除（或禁用 TEE 后端），即可稳定通过 `BASIC`。
+1. **Public unrevoked RKP pool**: switch TEE backend to [OhMyKeymint](https://github.com/qwq233/OhMyKeymint) + [omk-keybox-updater](https://github.com/D3SOX/microg-play-store-workarounds/tree/master/modules/omk-keybox-updater) (auto-fetches, validates Google root/expiry/CRL, notifies before expiry), or install an unrevoked `keybox.xml` via `.\run.bat install-keybox <file>`. Trade-off: shorter lifetime (~12 days) and revocation risk.
+2. **Private small-group issuer**: any spare older phone capable of `Duck ToolBox` Device RKP can feed multiple receivers via WebDAV.
+3. **`MEETS_BASIC_INTEGRITY` only (zero maintenance)**: remove `com.google.android.gms` / `com.android.vending` / `com.google.android.gsf` from `target.txt` (or disable the TEE backend) if you don't need Google Wallet or Strong-enforcing apps.
 
 ---
 
-## 5. 后续维护与常见排障
+## 5. Routine Maintenance & Troubleshooting
 
-### 周期维护清单
+### Maintenance Schedule
 
-| 项目 | 周期 | 电脑端一键命令 |
+| Task | Cadence | One-Click Command |
 | --- | --- | --- |
-| 检查状态与证书剩余天数 | 随时 | `.\run.bat doctor` |
-| 本机私有 RKP Keybox | 每 11–13 天（证书约 14 天过期） | `.\run.bat sync-usb --provision` 或 WebDAV 自动同步 |
-| PIF Canary 指纹 & 安全补丁 | 每 ~1 个月（或上一版指纹失效时） | `.\run.bat update-pif` |
-| 替换 Keybox 后清理残留缓存 | 切换失效/吊销 Keybox 时 | `.\run.bat reload-gms`（`install-keybox` 默认已自动执行） |
+| Health check & cert days remaining | Anytime | `.\run.bat doctor` |
+| Private RKP Keybox rotation | Every 11–13 days (~14d expiry) | `.\run.bat sync-usb --provision` or WebDAV auto-sync |
+| PIF Canary fingerprint & security patch | ~Monthly (or when expired) | `.\run.bat update-pif` |
+| Clear stale DroidGuard cache after swapping keybox | On revoked/expired keybox | `.\run.bat reload-gms` (auto-run by `install-keybox`) |
 
-### 常见坑位速查
+### Common Issues
 
-- **`Play Integrity API Checker` 报 `INTERNAL_ERROR (-100)`**：常见于只删了 `app_dg_cache/*` 但未同时删除 `databases/dg.db*`，导致 DroidGuard 报 `VM key ... not found in the cache`。直接运行 `.\run.bat reload-gms` 即可一次性清理并恢复。
-- **`Duck ToolBox Lite` 显示 `0 targets`**：因 `TEESimulator-RS` 使用模块 ID `tricky_store` 且 `versionCode >= 246`，Duck ToolBox 会按上游新版 TrickyStore 的 `config.ini` 读取；实际 `TEESimulator-RS` 仍正常读取 `target.txt`，不影响使用。
-- **突然掉三红**：先跑 `.\run.bat doctor` 检查两项——`keybox.xml` 是否过期或进了 [Google CRL](https://android.googleapis.com/attestation/status)；`pif.prop` 指纹是否过期。
+- **`Play Integrity API Checker` returns `INTERNAL_ERROR (-100)`**: usually caused by deleting `app_dg_cache/*` without deleting `databases/dg.db*` (`VM key ... not found in the cache`). Run `.\run.bat reload-gms`.
+- **`Duck ToolBox Lite` shows `0 targets`**: `TEESimulator-RS` uses module ID `tricky_store` with `versionCode >= 246`, causing Duck ToolBox to look for upstream `config.ini`; `TEESimulator-RS` still reads `target.txt` normally.
+- **Sudden drop to no green verdicts**: run `.\run.bat doctor` and check (1) whether `keybox.xml` expired or entered the [Google CRL](https://android.googleapis.com/attestation/status), and (2) whether `pif.prop` expired.
 
 ---
 
-## 6. 多设备 Keybox 自动同步（双模块 WebDAV 方案）
+## 6. Multi-Device Auto-Sync (Dual-Module WebDAV)
 
-个人拥有多台设备（1 台可自签旧机 + 若干接收机）时，只需做一件事：**签发机照常靠自身模块维持三绿，再用两个职责单一的 KSU / Magisk / APatch 模块通过 WebDAV 同步 `keybox.xml`**（如果偶尔插线，也可以直接用 `.\run.bat sync-usb`）。
+With one or more issuer devices and any number of receiver devices, install two dedicated KSU / APatch / Magisk modules to sync `keybox.xml` automatically over WebDAV (or use `.\run.bat sync-usb` over USB):
 
-| 模块 | 装在哪台机 | 职责与流量策略 |
+| Module | Install On | Role & Bandwidth Policy |
 | --- | --- | --- |
-| [keybox-webdav-push](./modules/keybox-webdav-push) | **签发机**（如小米 14） | 默认每 6h 做**纯本地 SHA-256 比对**（未变化 **0 字节网络流量**）；仅当本机 `keybox.xml` 更新且 XML 校验通过时才 `PUT` 上传一次（~5 KB） |
-| [keybox-webdav-pull](./modules/keybox-webdav-pull) | **接收机**（如小米 17 / 天玑 / Tensor） | 默认每 **24h** 轮询一次云端（WebUI 可改），携带 `If-None-Match` (`ETag`)；未变化服务端返回 **`HTTP 304`**（**0 字节正文下载**），有变化才校验 XML 并原子热替换 |
+| [keybox-webdav-push](./modules/keybox-webdav-push) | **Issuer** (e.g. Xiaomi 14) | Pure local SHA-256 check every 6h (**0 bytes network traffic** when unchanged); uploads valid XML as `keybox-<device_id>.xml` only when changed (multiple issuers safely share one WebDAV folder without overwriting each other; WebUI displays the local device ID for verification) |
+| [keybox-webdav-pull](./modules/keybox-webdav-pull) | **Receiver** (e.g. Xiaomi 17 / Dimensity / Tensor) | Polls every **24h** via WebDAV `PROPFIND` (`Depth: 1`), scans `keybox-*.xml` (plus legacy `keybox.xml`), and **pulls the newest file by server `getlastmodified`**; skips body download when unchanged and atomically replaces local `keybox.xml` after validation (WebUI shows current source filename & issuer ID) |
 
-> 为什么适合坚果云等免费 WebDAV：签发机未变动不发请求，接收机每天仅 1 次 `304` 条件探测，月流量不到 0.1 MB 且不会触发频繁请求限流。
+> Quota-friendly for free WebDAV hosts (e.g. Jianguoyun, Nextcloud, Alist/OpenList): idle issuers send zero requests and receivers run one `PROPFIND` per day (<0.1 MB/month). **Push and Pull are mutually exclusive on the same device** (blocked at zip install, PC hot-install, and runtime).
 
-### 安装与配置（一次配置，后续完全无感）
+### Install & Configure (Set Once, Zero Maintenance)
 
-1. **安装模块（两种方式等价，任选其一）**：
-   - **电脑免重启热装**（推荐，手机无需重启）：
+1. **Install modules (pick either method)**:
+   - **PC zero-reboot hot-install** (recommended):
      ```powershell
-     .\run.bat install-module push   # 连签发机执行
-     .\run.bat install-module pull   # 连接收机执行
+     .\run.bat install-module push   # on issuer device
+     .\run.bat install-module pull   # on receiver device
      ```
-   - **或刷入模块 zip**（从 GitHub Releases 直接下载，或电脑执行 `.\run.bat build-modules` 自打包至 `.local/`）：
-     在手机 KernelSU / APatch / Magisk 管理器中分别刷入 `keybox-webdav-push.zip` / `keybox-webdav-pull.zip` 即可。
-2. **手机端 WebUI 填写 WebDAV 配置（无需解包 zip、无需音量键）**：
-   - 在管理器模块列表点开该模块的 **WebUI**，分别填写 **WebDAV 地址**（如 `https://dav.jianguoyun.com/dav/`）、**远程文件夹**（如 `keybox`，文件名自动固定为 `keybox.xml`，最终路径 `https://.../dav/keybox/keybox.xml`）、用户名与应用密码，按需选择网络模式（默认**直连绕过 `tun0` 代理**，海外 WebDAV 可切为跟随 Root 路由或自定义代理），点 **「保存配置」** 并点一次 **「检查并推送 / 检查并拉取」** 即可。
-3. **日常维护**：
-   - 模块后台自动运行（无需电脑、无需 ADB Shell Root、长期不重启也会按周期触发）；
-   - 模块列表的 `description` 会实时显示上次同步时间与结果（如 `[OK 12-19 12:30] 304 unchanged`），点管理器原生 **「操作」(`action.sh`)** 按钮也可随时手动触发一次；
-   - 提前替换未过期的 Keybox 时 `TEESimulator-RS` / `OhMyKeymint` 会自动热重载，无需重启手机。
+   - **Or flash zips** from GitHub Releases (or built via `.\run.bat build-modules`) in KernelSU / APatch / Magisk Manager.
+2. **Configure in module WebUI**:
+   - Open the module's **WebUI** in your Root manager, fill in the **WebDAV base URL** (e.g. `https://dav.jianguoyun.com/dav/`), **remote folder** (e.g. `keybox`), username, and app password, pick network mode (defaults to **direct** bypassing `tun0`; switch to system root route or custom HTTP/SOCKS5 proxy if needed), then tap **Save** and trigger one manual push/pull.
+   - Cross-check the device ID shown in the top card of the Push WebUI against the synced source filename & issuer ID shown in the Pull WebUI.
+3. **Daily operation**:
+   - Runs automatically in the background without PC/ADB or reboots;
+   - Module `description` reflects the latest sync status (e.g. `[OK 12-19 12:30] unchanged (keybox-houji-3f8a1c.xml)`), and tapping the manager's native **Action (`action.sh`)** button triggers an immediate check;
+   - Both `TEESimulator-RS` and `OhMyKeymint` hot-reload updated `keybox.xml` automatically.
 
-### 安全红线
-- **绝不公开泄露私有 `keybox.xml`**（不发群、不传公开 GitHub、不开公开网盘直链）；
-- WebDAV 凭据仅以 `chmod 600` 保存在本机 `/data/adb/keybox_webdav_*.conf` 中，仅 root 可读；
-- 写入 `keybox.xml` 前始终校验 XML 及 PEM 证书/私钥完整并通过同目录临时文件原子 `mv` 覆盖，网络异常绝不破坏当前有效 Keybox。
+### Security Rules
+- **Never leak a private `keybox.xml`** (no public repos, chats, or public links);
+- WebDAV credentials are stored locally at `/data/adb/keybox_webdav_*.conf` with `chmod 600` (root-only);
+- Every write validates XML & PEM integrity and installs via same-directory atomic `mv`, so network errors never corrupt a working keybox.
